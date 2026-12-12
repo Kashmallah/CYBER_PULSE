@@ -1,5 +1,6 @@
-import React, { useState } from 'react';
+import React, { useState, useRef, useEffect } from 'react';
 import dragonLogo from '../assets/neon_cyber_dragon.jpg';
+import { IncidentLog } from '../types';
 import {
   Shield,
   Activity,
@@ -48,6 +49,7 @@ interface NavbarProps {
   themeMode?: string;
   isLight?: boolean;
   onToggleTheme?: () => void;
+  incidents?: IncidentLog[];
 }
 
 export const Navbar: React.FC<NavbarProps> = ({
@@ -59,11 +61,27 @@ export const Navbar: React.FC<NavbarProps> = ({
   onLogout,
   themeMode = 'system',
   isLight = false,
-  onToggleTheme
+  onToggleTheme,
+  incidents = []
 }) => {
   const [isDrawerOpen, setIsDrawerOpen] = useState(false);
   const [isNotificationsOpen, setIsNotificationsOpen] = useState(false);
   const [globalSearch, setGlobalSearch] = useState('');
+  const notificationsRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    const handleClickOutside = (event: MouseEvent) => {
+      if (notificationsRef.current && !notificationsRef.current.contains(event.target as Node)) {
+        setIsNotificationsOpen(false);
+      }
+    };
+    if (isNotificationsOpen) {
+      document.addEventListener('mousedown', handleClickOutside);
+    }
+    return () => {
+      document.removeEventListener('mousedown', handleClickOutside);
+    };
+  }, [isNotificationsOpen]);
 
   // 10 Full Enterprise SOC Pages for Server Admin
   const adminNavItems: NavItem[] = [
@@ -99,7 +117,7 @@ export const Navbar: React.FC<NavbarProps> = ({
   return (
     <>
       {/* Top Header Bar with Enterprise Global Components */}
-      <header className="h-16 border-b border-slate-800/80 bg-slate-950/90 backdrop-blur-xl px-4 flex items-center justify-between z-30 shrink-0 select-none">
+      <header className="relative z-50 h-16 border-b border-slate-800/80 bg-slate-950/90 backdrop-blur-xl px-4 flex items-center justify-between shrink-0 select-none">
         {/* Left: Menu Toggle & Brand */}
         <div className="flex items-center space-x-3">
           <button
@@ -164,42 +182,83 @@ export const Navbar: React.FC<NavbarProps> = ({
         {/* Right Actions: Notifications, Settings, Profile & Logout */}
         <div className="flex items-center space-x-2 font-mono">
           {/* Notifications Center */}
-          <div className="relative">
+          <div className="relative" ref={notificationsRef}>
             <button
               onClick={() => setIsNotificationsOpen(!isNotificationsOpen)}
               className="p-2 rounded-lg bg-slate-900 border border-slate-800 hover:border-cyan-500/40 text-slate-400 hover:text-white transition relative"
-              title="Notifications"
+              title="Alert Notifications"
             >
               <Bell className="w-4 h-4" />
               {unreadIncidentsCount > 0 && (
-                <span className="absolute -top-1 -right-1 w-4 h-4 bg-rose-600 text-white rounded-full text-[9px] font-bold flex items-center justify-center animate-pulse">
+                <span className="absolute -top-1 -right-1 w-4 h-4 bg-rose-600 text-white rounded-full text-[9px] font-bold flex items-center justify-center animate-pulse shadow-md shadow-rose-600/50">
                   {unreadIncidentsCount}
                 </span>
               )}
             </button>
 
             {isNotificationsOpen && (
-              <div className="absolute right-0 mt-2 w-80 bg-slate-900 border border-slate-700 rounded-xl p-3 shadow-2xl z-50 space-y-2 text-xs">
+              <div className="absolute right-0 top-full mt-2 w-80 sm:w-96 bg-slate-950 border border-slate-700/80 rounded-xl p-3 shadow-2xl z-50 space-y-2 text-xs">
                 <div className="flex items-center justify-between pb-2 border-b border-slate-800 font-bold text-white">
-                  <span>LIVE ALERT NOTIFICATIONS</span>
-                  <span className="text-[10px] text-cyan-400">{unreadIncidentsCount} New</span>
+                  <div className="flex items-center space-x-1.5">
+                    <AlertOctagon className="w-4 h-4 text-rose-400" />
+                    <span>SECURITY ALERT NOTIFICATIONS</span>
+                  </div>
+                  <span className="text-[10px] font-mono px-2 py-0.5 rounded-full bg-rose-950 border border-rose-500/50 text-rose-400">
+                    {unreadIncidentsCount} Active
+                  </span>
                 </div>
-                <div className="space-y-1.5 max-h-56 overflow-y-auto">
-                  {unreadIncidentsCount === 0 ? (
-                    <div className="text-center py-4 text-slate-500 text-[11px]">No active unread alerts</div>
-                  ) : (
-                    <div
-                      onClick={() => {
-                        onSelectView('incidents');
-                        setIsNotificationsOpen(false);
-                      }}
-                      className="p-2 rounded-lg bg-rose-950/40 border border-rose-500/40 text-slate-200 cursor-pointer hover:bg-rose-950/70 space-y-1"
-                    >
-                      <div className="font-bold text-rose-400 text-[11px]">Active Security Incident Detected</div>
-                      <div className="text-[10px] text-slate-400">Click to open Incident Management triage</div>
+                <div className="space-y-1.5 max-h-72 overflow-y-auto pr-1">
+                  {(!incidents || incidents.length === 0) ? (
+                    <div className="text-center py-6 text-slate-500 text-[11px] font-mono">
+                      ✓ No active security alerts. System normal.
                     </div>
+                  ) : (
+                    incidents.slice(0, 5).map((inc) => (
+                      <div
+                        key={inc.id}
+                        onClick={() => {
+                          onSelectView('incidents');
+                          setIsNotificationsOpen(false);
+                        }}
+                        className={`p-2.5 rounded-lg border cursor-pointer transition space-y-1 ${
+                          !inc.resolved
+                            ? 'bg-rose-950/40 border-rose-500/50 hover:bg-rose-950/70 text-slate-200'
+                            : 'bg-slate-900/60 border-slate-800 hover:bg-slate-800 text-slate-400'
+                        }`}
+                      >
+                        <div className="flex items-center justify-between">
+                          <span className="font-bold text-[11px] text-rose-300 truncate max-w-[200px]">
+                            {inc.attack_name || inc.vector_key}
+                          </span>
+                          <span className={`text-[9px] font-bold px-1.5 py-0.2 rounded uppercase ${
+                            inc.severity === 'Critical'
+                              ? 'bg-rose-900 text-rose-200 border border-rose-600'
+                              : inc.severity === 'High'
+                              ? 'bg-amber-950 text-amber-300 border border-amber-600'
+                              : 'bg-slate-800 text-slate-300 border border-slate-700'
+                          }`}>
+                            {inc.severity}
+                          </span>
+                        </div>
+                        <div className="text-[10px] text-slate-400 flex items-center justify-between">
+                          <span>Target: <strong className="text-cyan-400">{inc.endpoint_id}</strong></span>
+                          <span>{inc.timestamp ? new Date(inc.timestamp).toLocaleTimeString() : 'Recent'}</span>
+                        </div>
+                      </div>
+                    ))
                   )}
                 </div>
+                {incidents && incidents.length > 0 && (
+                  <button
+                    onClick={() => {
+                      onSelectView('incidents');
+                      setIsNotificationsOpen(false);
+                    }}
+                    className="w-full text-center py-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 text-cyan-400 border border-slate-800 hover:border-cyan-500/40 font-mono text-[10px] font-bold uppercase transition"
+                  >
+                    View All Incident Playbooks &rarr;
+                  </button>
+                )}
               </div>
             )}
           </div>

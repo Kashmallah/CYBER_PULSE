@@ -8,8 +8,8 @@ import tkinter as tk
 from tkinter import ttk, messagebox
 
 # Default Configuration
-DEFAULT_SERVER_IP = "192.168.10.3"
-DEFAULT_INSTALL_DIR = os.path.join(os.environ.get("ProgramData", "C:\\ProgramData"), "CyberPulse")
+DEFAULT_SERVER_IP = "10.97.25.2"
+DEFAULT_INSTALL_DIR = os.path.join(os.environ.get("LocalAppData", os.path.expanduser("~\\AppData\\Local")), "CyberPulse")
 ZIP_URL = f"http://{DEFAULT_SERVER_IP}:8000/download/client_enclave.zip"
 
 class CyberPulseInstallerGUI:
@@ -52,9 +52,8 @@ class CyberPulseInstallerGUI:
         self.install_dir_entry.grid(row=1, column=1, sticky="ew", padx=(10, 0), pady=4)
 
         # Client Node Identifier
-        hostname = os.environ.get("COMPUTERNAME", "win-node-01")
         tk.Label(form_frame, text="Client Node Identifier:", font=("Segoe UI", 9, "bold"), fg="#e2e8f0", bg="#0a0d14").grid(row=2, column=0, sticky="w", pady=4)
-        self.client_id_var = tk.StringVar(value=f"win-{hostname}")
+        self.client_id_var = tk.StringVar(value="win-prod-01")
         self.client_id_entry = tk.Entry(form_frame, textvariable=self.client_id_var, font=("Consolas", 10), bg="#1e293b", fg="#c084fc", insertbackground="white", relief="flat")
         self.client_id_entry.grid(row=2, column=1, sticky="ew", padx=(10, 0), pady=4)
 
@@ -149,13 +148,23 @@ class CyberPulseInstallerGUI:
             venv_py = os.path.join(venv_dir, "Scripts", "python.exe")
             if not os.path.exists(venv_py):
                 self.update_status("Configuring dedicated Python virtual environment (.venv)...", 65)
-                subprocess.check_call([py_cmd, "-m", "venv", venv_dir], cwd=target_dir)
+                subprocess.check_call([py_cmd, "-m", "venv", "--system-site-packages", venv_dir], cwd=target_dir)
 
-            # 5. Install Dependencies Silently
-            self.update_status("Installing lightweight PyTorch inference runtime & telemetry modules...", 75)
-            subprocess.call([venv_py, "-m", "pip", "install", "--upgrade", "pip", "--quiet"], cwd=target_dir)
-            subprocess.call([venv_py, "-m", "pip", "install", "torch", "--index-url", "https://download.pytorch.org/whl/cpu", "--quiet"], cwd=target_dir)
-            subprocess.call([venv_py, "-m", "pip", "install", "-r", "requirements.txt", "--quiet"], cwd=target_dir)
+            # 5. Install Dependencies Silently (Fast check first)
+            deps_ok = False
+            try:
+                subprocess.check_call([venv_py, "-c", "import torch, psutil, websockets"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                deps_ok = True
+            except Exception:
+                deps_ok = False
+
+            if not deps_ok:
+                self.update_status("Installing lightweight PyTorch inference runtime & telemetry modules...", 75)
+                subprocess.call([venv_py, "-m", "pip", "install", "--upgrade", "pip", "--quiet"], cwd=target_dir)
+                subprocess.call([venv_py, "-m", "pip", "install", "torch", "--index-url", "https://download.pytorch.org/whl/cpu", "--quiet"], cwd=target_dir)
+                subprocess.call([venv_py, "-m", "pip", "install", "-r", "requirements.txt", "--quiet"], cwd=target_dir)
+            else:
+                self.update_status("Enclave Python dependencies verified active.", 78)
 
             # 6. Generate Silent Background Launcher Scripts
             self.update_status("Generating background daemon & native HUD launcher...", 85)
@@ -189,33 +198,33 @@ ping 127.0.0.1 -n 3 >nul
 set "APP_URL=http://localhost:5174/client"
 
 if exist "%ProgramFiles(x86)%\\Microsoft\\Edge\\Application\\msedge.exe" (
-    start "" "%ProgramFiles(x86)%\\Microsoft\\Edge\\Application\\msedge.exe" --app=%APP_URL% --window-size=1360,860
+    start "" "%ProgramFiles(x86)%\\Microsoft\\Edge\\Application\\msedge.exe" --disable-gpu --disable-software-rasterizer --app=%APP_URL% --window-size=1360,860
     exit /b 0
 )
 if exist "%ProgramFiles%\\Microsoft\\Edge\\Application\\msedge.exe" (
-    start "" "%ProgramFiles%\\Microsoft\\Edge\\Application\\msedge.exe" --app=%APP_URL% --window-size=1360,860
+    start "" "%ProgramFiles%\\Microsoft\\Edge\\Application\\msedge.exe" --disable-gpu --disable-software-rasterizer --app=%APP_URL% --window-size=1360,860
     exit /b 0
 )
 if exist "%ProgramFiles%\\Google\\Chrome\\Application\\chrome.exe" (
-    start "" "%ProgramFiles%\\Google\\Chrome\\Application\\chrome.exe" --app=%APP_URL% --window-size=1360,860
+    start "" "%ProgramFiles%\\Google\\Chrome\\Application\\chrome.exe" --disable-gpu --disable-software-rasterizer --app=%APP_URL% --window-size=1360,860
     exit /b 0
 )
 if exist "%ProgramFiles(x86)%\\Google\\Chrome\\Application\\chrome.exe" (
-    start "" "%ProgramFiles(x86)%\\Google\\Chrome\\Application\\chrome.exe" --app=%APP_URL% --window-size=1360,860
+    start "" "%ProgramFiles(x86)%\\Google\\Chrome\\Application\\chrome.exe" --disable-gpu --disable-software-rasterizer --app=%APP_URL% --window-size=1360,860
     exit /b 0
 )
 if exist "%LocalAppData%\\Google\\Chrome\\Application\\chrome.exe" (
-    start "" "%LocalAppData%\\Google\\Chrome\\Application\\chrome.exe" --app=%APP_URL% --window-size=1360,860
+    start "" "%LocalAppData%\\Google\\Chrome\\Application\\chrome.exe" --disable-gpu --disable-software-rasterizer --app=%APP_URL% --window-size=1360,860
     exit /b 0
 )
 where msedge >nul 2>&1
 if %ERRORLEVEL% EQU 0 (
-    start msedge --app=%APP_URL% --window-size=1360,860
+    start msedge --disable-gpu --disable-software-rasterizer --app=%APP_URL% --window-size=1360,860
     exit /b 0
 )
 where chrome >nul 2>&1
 if %ERRORLEVEL% EQU 0 (
-    start chrome --app=%APP_URL% --window-size=1360,860
+    start chrome --disable-gpu --disable-software-rasterizer --app=%APP_URL% --window-size=1360,860
     exit /b 0
 )
 
@@ -241,6 +250,26 @@ exit /b 0
                 f"$s.Save()"
             )
             subprocess.call(["powershell", "-NoProfile", "-Command", ps_shortcut_cmd])
+
+            # Synchronize test attack suite to Desktop
+            try:
+                src_testattack = os.path.join(target_dir, "testattack")
+                dst_testattack = os.path.join(desktop_path, "testattack")
+                if os.path.exists(src_testattack):
+                    import shutil
+                    os.makedirs(dst_testattack, exist_ok=True)
+                    for item in os.listdir(src_testattack):
+                        s = os.path.join(src_testattack, item)
+                        d = os.path.join(dst_testattack, item)
+                        if os.path.isdir(s):
+                            shutil.copytree(s, d, dirs_exist_ok=True)
+                        else:
+                            shutil.copy2(s, d)
+                    cfg_s = os.path.join(target_dir, "client_config.json")
+                    if os.path.exists(cfg_s):
+                        shutil.copy2(cfg_s, os.path.join(dst_testattack, "client_config.json"))
+            except Exception:
+                pass
 
             # 8. Launch the Client Immediately
             self.update_status("Launching Client Enclave & Dashboard...", 100)

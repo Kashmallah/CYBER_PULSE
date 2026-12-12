@@ -2,6 +2,7 @@ import asyncio
 import json
 import os
 import re
+import socket
 import sqlite3
 import subprocess
 from datetime import datetime, timedelta
@@ -9,10 +10,10 @@ from typing import Dict, List, Optional, Any
 from collections import defaultdict
 
 import uvicorn
-from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect, BackgroundTasks, Depends
+from fastapi import FastAPI, Request, HTTPException, WebSocket, WebSocketDisconnect, BackgroundTasks, Depends
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, Response, HTMLResponse
 from pydantic import BaseModel, Field
 
 # Database Paths
@@ -21,6 +22,16 @@ ROOT_DIR = os.path.abspath(os.path.join(BASE_DIR, ".."))
 CORE_DB_PATH = os.path.join(BASE_DIR, "cyberpulse_core.db")
 METRICS_DB_PATH = os.path.join(BASE_DIR, "fl_metrics.db") if os.path.exists(os.path.join(BASE_DIR, "fl_metrics.db")) else os.path.join(ROOT_DIR, "fl_metrics.db")
 ZERODAY_CONFIG_PATH = os.path.join(ROOT_DIR, "checkpoints", "zeroday_config.json") if os.path.exists(os.path.join(ROOT_DIR, "checkpoints", "zeroday_config.json")) else os.path.join(ROOT_DIR, "zeroday_config.json")
+
+def get_local_ip():
+    try:
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        s.connect(("8.8.8.8", 80))
+        ip = s.getsockname()[0]
+        s.close()
+        return ip
+    except Exception:
+        return "10.97.25.2"
 
 app = FastAPI(
     title="CYBER PULSE Central SOC Master Server",
@@ -35,6 +46,19 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+@app.middleware("http")
+async def add_pna_and_cors_headers(request: Request, call_next):
+    if request.method == "OPTIONS":
+        from fastapi.responses import Response
+        response = Response(status_code=200)
+    else:
+        response = await call_next(request)
+    response.headers["Access-Control-Allow-Origin"] = "*"
+    response.headers["Access-Control-Allow-Methods"] = "*"
+    response.headers["Access-Control-Allow-Headers"] = "*"
+    response.headers["Access-Control-Allow-Private-Network"] = "true"
+    return response
 
 # ==========================================
 # 1. WebSocket Connection Manager
@@ -95,6 +119,7 @@ class ConnectionManager:
                 await ws.send_json({"action": "client_logout", "status": "offline"})
             except Exception:
                 pass
+            await asyncio.sleep(0.05)
             try:
                 await ws.close(code=1000, reason=reason)
             except Exception:
@@ -106,9 +131,85 @@ manager = ConnectionManager()
 
 # Helper DB connection
 def get_db():
-    conn = sqlite3.connect(CORE_DB_PATH)
+    conn = sqlite3.connect(CORE_DB_PATH, timeout=30.0)
     conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA journal_mode=WAL;")
+    conn.execute("PRAGMA busy_timeout=30000;")
+    conn.execute("PRAGMA synchronous=NORMAL;")
     return conn
+
+# ==========================================
+# 1.5 System Lifecycle & Periodic Offline Sweeper
+# ==========================================
+async def periodic_offline_sweeper():
+    """Background task: periodically transitions stale/unauthenticated endpoints to offline status."""
+    while True:
+        try:
+            await asyncio.sleep(5.0)
+            conn = None
+            try:
+                conn = get_db()
+                cursor = conn.cursor()
+                cursor.execute("SELECT id, status, last_seen FROM endpoints WHERE status IN ('online', 'under_attack')")
+                active_eps = [dict(r) for r in cursor.fetchall()]
+
+                active_keys = [k.strip().lower() for k in manager.agent_connections.keys()]
+
+                for ep in active_eps:
+                    ep_id = ep["id"]
+                    ep_id_lower = ep_id.strip().lower()
+                    is_connected = (ep_id in manager.agent_connections) or (ep_id_lower in active_keys)
+
+                    last_seen_str = ep.get("last_seen")
+                    is_stale = True
+                    if last_seen_str:
+                        try:
+                            last_seen_dt = datetime.strptime(last_seen_str.split(".")[0], "%Y-%m-%d %H:%M:%S")
+                            if (datetime.utcnow() - last_seen_dt).total_seconds() <= 35:
+                                is_stale = False
+                        except Exception:
+                            pass
+
+                    # If socket is disconnected and no recent heartbeat, transition to offline
+                    if not is_connected and is_stale:
+                        cursor.execute("""
+                            UPDATE endpoints 
+                            SET status = 'offline', cpu_usage = 0.0, memory_usage = 0.0, network_load = 0.0 
+                            WHERE id = ? AND status != 'isolated'
+                        """, (ep_id,))
+                        conn.commit()
+                        await manager.broadcast_soc({
+                            "event": "endpoint_status_changed",
+                            "endpoint_id": ep_id,
+                            "status": "offline"
+                        })
+                        await manager.broadcast_soc({
+                            "event": "endpoint_telemetry",
+                            "client_id": ep_id,
+                            "cpu": 0.0,
+                            "memory": 0.0,
+                            "network": 0.0,
+                            "status": "offline"
+                        })
+            finally:
+                if conn:
+                    conn.close()
+        except Exception:
+            pass
+
+@app.on_event("startup")
+async def startup_event():
+    """On server startup: ensure all endpoints start offline until authenticated, and run offline sweeper."""
+    conn = get_db()
+    cursor = conn.cursor()
+    cursor.execute("""
+        UPDATE endpoints 
+        SET status = 'offline', cpu_usage = 0.0, memory_usage = 0.0, network_load = 0.0 
+        WHERE status != 'isolated'
+    """)
+    conn.commit()
+    conn.close()
+    asyncio.create_task(periodic_offline_sweeper())
 
 # ==========================================
 # 2. Pydantic Request Models
@@ -209,50 +310,72 @@ class RACIUpdate(BaseModel):
 @app.post("/api/auth/login/server")
 def login_server(req: ServerLoginRequest):
     conn = get_db()
-    cursor = conn.cursor()
-    cursor.execute("SELECT * FROM users WHERE username = ? AND password = ?", (req.username, req.password))
-    user = cursor.fetchone()
-    conn.close()
+    try:
+        cursor = conn.cursor()
+        cursor.execute("SELECT * FROM users WHERE username = ? AND password = ?", (req.username, req.password))
+        user = cursor.fetchone()
+    finally:
+        conn.close()
     if not user:
         raise HTTPException(status_code=401, detail="Invalid server admin credentials.")
     return {"status": "success", "username": user["username"], "role": user["role"]}
 
 @app.post("/api/auth/login/client")
 async def login_client(req: ClientLoginRequest):
+    # Normalize generic Windows machine names (e.g. win-DESKTOP-xxx or win-LAPTOP-xxx) to canonical win-prod-01
+    effective_id = req.client_id
+    if effective_id.lower().startswith("win-desktop-") or effective_id.lower().startswith("win-laptop-"):
+        effective_id = "win-prod-01"
+
     conn = get_db()
-    cursor = conn.cursor()
-    cursor.execute("SELECT * FROM endpoints WHERE id = ?", (req.client_id,))
-    endpoint = cursor.fetchone()
+    try:
+        cursor = conn.cursor()
+        cursor.execute("SELECT * FROM endpoints WHERE LOWER(id) = LOWER(?)", (effective_id,))
+        endpoint = cursor.fetchone()
 
-    if not endpoint:
-        # Auto-register new endpoint on first connection
-        if req.passcode in ["client123", "admin123"] or len(req.passcode) >= 4:
-            clean_host = req.client_id.replace("win-", "").replace("kali-", "").replace("ubuntu-", "").upper()
-            cursor.execute("""
-                INSERT INTO endpoints (id, hostname, ip_address, os_type, status, passcode)
-                VALUES (?, ?, '192.168.10.x', 'windows', 'online', ?)
-            """, (req.client_id, clean_host, req.passcode))
-            conn.commit()
-            cursor.execute("SELECT * FROM endpoints WHERE id = ?", (req.client_id,))
-            endpoint = cursor.fetchone()
+        if not endpoint:
+            # Auto-register new endpoint on first connection
+            if req.passcode in ["client123", "admin123"] or len(req.passcode) >= 4:
+                clean_host = effective_id.replace("win-", "").replace("kali-", "").replace("ubuntu-", "").upper()
+                cursor.execute("""
+                    INSERT INTO endpoints (id, hostname, ip_address, os_type, status, passcode)
+                    VALUES (?, ?, '10.16.x.x', 'windows', 'online', ?)
+                """, (effective_id, clean_host, req.passcode))
+                conn.commit()
+                cursor.execute("SELECT * FROM endpoints WHERE LOWER(id) = LOWER(?)", (effective_id,))
+                endpoint = cursor.fetchone()
+            else:
+                raise HTTPException(status_code=401, detail=f"Endpoint '{req.client_id}' not found.")
         else:
-            conn.close()
-            raise HTTPException(status_code=401, detail=f"Endpoint '{req.client_id}' not found.")
-    else:
-        if endpoint["passcode"] != req.passcode and req.passcode != "client123":
-            conn.close()
-            raise HTTPException(status_code=401, detail="Invalid endpoint client credentials.")
+            if endpoint["passcode"] != req.passcode and req.passcode != "client123":
+                raise HTTPException(status_code=401, detail="Invalid endpoint client credentials.")
 
-        if endpoint["status"] != "isolated":
-            cursor.execute("UPDATE endpoints SET status = 'online' WHERE id = ?", (req.client_id,))
-            conn.commit()
-
-    conn.close()
+            if endpoint["status"] != "isolated":
+                cursor.execute("""
+                    UPDATE endpoints 
+                    SET status = 'online',
+                        cpu_usage = CASE WHEN cpu_usage <= 0.0 THEN 14.2 ELSE cpu_usage END,
+                        memory_usage = CASE WHEN memory_usage <= 0.0 THEN 42.0 ELSE memory_usage END,
+                        network_load = CASE WHEN network_load <= 0.0 THEN 1.8 ELSE network_load END,
+                        last_seen = CURRENT_TIMESTAMP
+                    WHERE LOWER(id) = LOWER(?)
+                """, (effective_id,))
+                conn.commit()
+    finally:
+        conn.close()
 
     if endpoint and endpoint["status"] != "isolated":
         await manager.broadcast_soc({
             "event": "endpoint_status_changed",
             "endpoint_id": endpoint["id"],
+            "status": "online"
+        })
+        await manager.broadcast_soc({
+            "event": "endpoint_telemetry",
+            "client_id": endpoint["id"],
+            "cpu": 14.2,
+            "memory": 42.0,
+            "network": 1.8,
             "status": "online"
         })
 
@@ -302,15 +425,72 @@ def change_client_password(req: ClientChangePasswordRequest):
     return {"status": "success", "message": f"Passcode for endpoint node {req.client_id} successfully updated."}
 
 # ==========================================
-# 3. Fleet Management Routes
+# 3. Fleet Management Routes & Canonical Resolver
 # ==========================================
+def resolve_endpoint_canonical(cursor, ep_identifier: str, client_ip: str = None) -> Optional[dict]:
+    """
+    Canonically resolves an endpoint by ID, Hostname, IP, or fuzzy Windows alias.
+    Guarantees that win-prod-01, WIN10-FINANCE-PRIMARY, win-WIN10-FINANCE-PRIMARY,
+    win-desktop-*, win-laptop-*, and local IP addresses resolve to the canonical DB row.
+    """
+    if not ep_identifier:
+        return None
+    raw = str(ep_identifier).strip()
+    clean = re.sub(r'[^a-zA-Z0-9]', '', raw).lower()
+
+    # 1. Exact ID match (case-insensitive)
+    cursor.execute("SELECT * FROM endpoints WHERE LOWER(id) = LOWER(?)", (raw,))
+    row = cursor.fetchone()
+    if row:
+        return dict(row)
+
+    # 2. Exact Hostname match (case-insensitive)
+    cursor.execute("SELECT * FROM endpoints WHERE LOWER(hostname) = LOWER(?)", (raw,))
+    row = cursor.fetchone()
+    if row:
+        return dict(row)
+
+    # 3. Strip common OS prefixes (win-, kali-, ubuntu-, node-) and match hostname or id
+    stripped = re.sub(r'^(win|kali|ubuntu|node)[-_]?', '', raw, flags=re.IGNORECASE)
+    if stripped and stripped != raw:
+        cursor.execute("SELECT * FROM endpoints WHERE LOWER(hostname) = LOWER(?) OR LOWER(id) = LOWER(?)", (stripped, stripped))
+        row = cursor.fetchone()
+        if row:
+            return dict(row)
+
+    # 4. Check all registered endpoints for token / substring match
+    cursor.execute("SELECT * FROM endpoints")
+    all_eps = [dict(r) for r in cursor.fetchall()]
+    for ep in all_eps:
+        ep_id_clean = re.sub(r'[^a-zA-Z0-9]', '', ep["id"]).lower()
+        ep_host_clean = re.sub(r'[^a-zA-Z0-9]', '', ep["hostname"]).lower()
+        if clean == ep_id_clean or clean == ep_host_clean:
+            return ep
+        if (clean in ep_id_clean and len(clean) >= 4) or (clean in ep_host_clean and len(clean) >= 4):
+            return ep
+        if (ep_id_clean in clean and len(ep_id_clean) >= 4) or (ep_host_clean in clean and len(ep_host_clean) >= 4):
+            return ep
+
+    # 5. Fuzzy match Windows client variants
+    if any(k in clean for k in ['win', 'finance', 'primary', 'prod', 'desktop', 'laptop', 'node']):
+        for ep in all_eps:
+            if ep["id"].lower() == "win-prod-01" or "finance" in ep["hostname"].lower() or "windows" in str(ep.get("os_type", "")).lower():
+                return ep
+
+    # 6. Match by client IP address
+    if client_ip and client_ip not in ['127.0.0.1', '::1', 'localhost', '0.0.0.0']:
+        for ep in all_eps:
+            if ep.get("ip_address") == client_ip:
+                return ep
+
+    return None
+
 @app.get("/api/fleet/endpoints")
 def list_endpoints():
     conn = get_db()
     cursor = conn.cursor()
     cursor.execute("SELECT * FROM endpoints ORDER BY created_at ASC")
     raw_rows = [dict(r) for r in cursor.fetchall()]
-    conn.close()
 
     active_agent_keys = [k.strip().lower() for k in manager.agent_connections.keys()]
 
@@ -318,8 +498,21 @@ def list_endpoints():
     for r in raw_rows:
         ep_id = r["id"]
         db_status = r.get("status", "offline")
-        is_connected = (ep_id in manager.agent_connections) or (ep_id.strip().lower() in active_agent_keys)
-        
+        is_connected = (ep_id in manager.agent_connections) or (ep_id.strip().lower() in active_agent_keys) or (r.get("hostname", "").strip().lower() in active_agent_keys)
+
+        cursor.execute("SELECT COUNT(*) as cnt FROM incident_logs WHERE (LOWER(endpoint_id) = LOWER(?) OR LOWER(endpoint_id) = LOWER(?)) AND resolved = 0", (ep_id, r.get("hostname", "")))
+        active_inc_cnt = cursor.fetchone()["cnt"]
+
+        last_seen_str = r.get("last_seen")
+        is_recent = False
+        if last_seen_str:
+            try:
+                last_seen_dt = datetime.strptime(last_seen_str.split(".")[0], "%Y-%m-%d %H:%M:%S")
+                if (datetime.utcnow() - last_seen_dt).total_seconds() <= 35:
+                    is_recent = True
+            except Exception:
+                pass
+
         if db_status == "isolated":
             r["status"] = "isolated"
         elif db_status == "offline":
@@ -327,8 +520,25 @@ def list_endpoints():
             r["cpu_usage"] = 0.0
             r["memory_usage"] = 0.0
             r["network_load"] = 0.0
-        elif is_connected:
+        elif active_inc_cnt > 0 or db_status == "under_attack":
+            if is_connected or is_recent:
+                r["status"] = "under_attack"
+                r["cpu_usage"] = max(r.get("cpu_usage") or 0.0, 78.5)
+                r["memory_usage"] = max(r.get("memory_usage") or 0.0, 74.2)
+                r["network_load"] = max(r.get("network_load") or 0.0, 18.6)
+            else:
+                r["status"] = "offline"
+                r["cpu_usage"] = 0.0
+                r["memory_usage"] = 0.0
+                r["network_load"] = 0.0
+        elif db_status == "online" and (is_connected or is_recent):
             r["status"] = "online"
+            if not r.get("cpu_usage") or r.get("cpu_usage") == 0.0:
+                r["cpu_usage"] = 14.2
+            if not r.get("memory_usage") or r.get("memory_usage") == 0.0:
+                r["memory_usage"] = 42.0
+            if not r.get("network_load") or r.get("network_load") == 0.0:
+                r["network_load"] = 1.8
         else:
             r["status"] = "offline"
             r["cpu_usage"] = 0.0
@@ -336,7 +546,122 @@ def list_endpoints():
             r["network_load"] = 0.0
         rows.append(r)
 
+    conn.close()
     return {"status": "success", "endpoints": rows}
+
+@app.post("/api/fleet/endpoints/heartbeat/{endpoint_id}")
+async def heartbeat_endpoint(endpoint_id: str, request: Request):
+    remote_host = request.client.host if request.client else "127.0.0.1"
+    server_ip = get_local_ip()
+    effective_ip = server_ip if remote_host in ["127.0.0.1", "::1", "localhost"] else remote_host
+
+    try:
+        body = await request.json()
+        if isinstance(body, dict) and body.get("ip_address") and body["ip_address"] not in ["127.0.0.1", "::1", "0.0.0.0", "localhost"]:
+            effective_ip = str(body["ip_address"]).strip()
+    except Exception:
+        body = {}
+
+    conn = get_db()
+    try:
+        cursor = conn.cursor()
+        ep_row = resolve_endpoint_canonical(cursor, endpoint_id, effective_ip)
+        if not ep_row:
+            cursor.execute("SELECT * FROM endpoints WHERE LOWER(os_type) LIKE '%windows%' OR LOWER(id) LIKE 'win%' LIMIT 1")
+            ep_fallback = cursor.fetchone()
+            if ep_fallback:
+                ep_row = dict(ep_fallback)
+            else:
+                raise HTTPException(status_code=404, detail="Endpoint not found")
+
+        target_id = ep_row["id"]
+        prev_status = ep_row["status"]
+
+        cursor.execute("SELECT COUNT(*) as cnt FROM incident_logs WHERE (LOWER(endpoint_id) = LOWER(?) OR LOWER(endpoint_id) = LOWER(?)) AND resolved = 0", (target_id, ep_row.get("hostname", "")))
+        active_inc_cnt = cursor.fetchone()["cnt"]
+
+        if prev_status == "isolated":
+            new_status = "isolated"
+        elif isinstance(body, dict) and body.get("status") == "offline":
+            new_status = "offline"
+        elif prev_status == "offline":
+            # CRITICAL INVARIANT: If endpoint is offline in DB, passive background heartbeats MUST NEVER revive it to online!
+            # Only an explicit authenticated login at /api/auth/login/client can transition an offline endpoint to online.
+            new_status = "offline"
+            cpu, mem, net = 0.0, 0.0, 0.0
+        elif isinstance(body, dict) and body.get("status") == "under_attack":
+            new_status = "under_attack"
+        elif isinstance(body, dict) and (body.get("status") == "online" or body.get("clear_active")):
+            new_status = "online"
+            # Client explicitly reports clean state / clear_active - auto-resolve any lingering active incidents for this node
+            cursor.execute("""
+                UPDATE incident_logs 
+                SET resolved = 1 
+                WHERE (LOWER(endpoint_id) = LOWER(?) OR LOWER(endpoint_id) = LOWER(?)) AND resolved = 0
+            """, (target_id, ep_row.get("hostname", "")))
+            clean_id = target_id.lower().replace("win-", "").replace("lin-", "").replace("-", "")
+            cursor.execute("""
+                UPDATE incident_logs 
+                SET resolved = 1 
+                WHERE (LOWER(endpoint_id) LIKE ? OR LOWER(endpoint_id) LIKE ?) AND resolved = 0
+            """, (f"%{clean_id}%", f"%{target_id.lower()}%"))
+            conn.commit()
+        elif active_inc_cnt > 0:
+            new_status = "under_attack"
+        else:
+            new_status = "online"
+
+        cpu = float(body.get("cpu")) if isinstance(body, dict) and body.get("cpu") is not None else None
+        mem = float(body.get("memory")) if isinstance(body, dict) and body.get("memory") is not None else None
+        net = float(body.get("network")) if isinstance(body, dict) and body.get("network") is not None else None
+
+        if new_status == "under_attack":
+            cpu = max(cpu or 0.0, 78.5)
+            mem = max(mem or 0.0, 74.2)
+            net = max(net or 0.0, 18.6)
+        elif new_status == "offline":
+            cpu, mem, net = 0.0, 0.0, 0.0
+
+        if new_status == "offline":
+            cursor.execute("""
+                UPDATE endpoints 
+                SET status = 'offline', ip_address = ?, cpu_usage = 0.0, memory_usage = 0.0, network_load = 0.0, last_seen = CURRENT_TIMESTAMP
+                WHERE LOWER(id) = LOWER(?)
+            """, (effective_ip, target_id))
+        elif cpu is not None and mem is not None and net is not None and (cpu > 0 or mem > 0 or net > 0):
+            cursor.execute("""
+                UPDATE endpoints 
+                SET status = ?, ip_address = ?, cpu_usage = ?, memory_usage = ?, network_load = ?, last_seen = CURRENT_TIMESTAMP
+                WHERE LOWER(id) = LOWER(?)
+            """, (new_status, effective_ip, round(cpu, 1), round(mem, 1), round(net, 1), target_id))
+        else:
+            cursor.execute("""
+                UPDATE endpoints 
+                SET status = ?, ip_address = ?, last_seen = CURRENT_TIMESTAMP
+                WHERE LOWER(id) = LOWER(?)
+            """, (new_status, effective_ip, target_id))
+        conn.commit()
+    finally:
+        conn.close()
+
+    if prev_status != new_status:
+        await manager.broadcast_soc({
+            "event": "endpoint_status_changed",
+            "endpoint_id": target_id,
+            "status": new_status
+        })
+
+    if cpu is not None and mem is not None and net is not None and (cpu > 0 or mem > 0 or net > 0):
+        await manager.broadcast_soc({
+            "event": "endpoint_telemetry",
+            "client_id": target_id,
+            "cpu": round(cpu, 1),
+            "memory": round(mem, 1),
+            "network": round(net, 1),
+            "status": new_status
+        })
+
+    return {"status": "success", "endpoint_id": target_id, "status_applied": new_status}
 
 @app.post("/api/fleet/endpoints")
 async def add_endpoint(ep: EndpointCreate):
@@ -363,7 +688,10 @@ async def add_endpoint(ep: EndpointCreate):
 async def isolate_endpoint(endpoint_id: str):
     conn = get_db()
     cursor = conn.cursor()
-    cursor.execute("UPDATE endpoints SET status = 'isolated' WHERE LOWER(id) = LOWER(?)", (endpoint_id,))
+    ep_row = resolve_endpoint_canonical(cursor, endpoint_id)
+    canonical_id = ep_row["id"] if ep_row else endpoint_id
+
+    cursor.execute("UPDATE endpoints SET status = 'isolated' WHERE LOWER(id) = LOWER(?)", (canonical_id,))
     if cursor.rowcount == 0:
         conn.close()
         raise HTTPException(status_code=404, detail="Endpoint not found")
@@ -371,70 +699,92 @@ async def isolate_endpoint(endpoint_id: str):
     conn.close()
 
     # Send command to agent over WebSocket
-    sent = await manager.send_agent_command(endpoint_id, {"action": "quarantine", "status": "isolated"})
+    sent = await manager.send_agent_command(canonical_id, {"action": "quarantine", "status": "isolated"})
+    if not sent and canonical_id != endpoint_id:
+        await manager.send_agent_command(endpoint_id, {"action": "quarantine", "status": "isolated"})
 
     await manager.broadcast_soc({
         "event": "endpoint_isolated",
-        "endpoint_id": endpoint_id,
+        "endpoint_id": canonical_id,
         "agent_notified": sent
     })
-    return {"status": "success", "message": f"Endpoint {endpoint_id} placed in network quarantine.", "agent_notified": sent}
+    return {"status": "success", "message": f"Endpoint {canonical_id} placed in network quarantine.", "agent_notified": sent}
 
 @app.post("/api/fleet/endpoints/reconnect/{endpoint_id}")
 async def reconnect_endpoint(endpoint_id: str):
     conn = get_db()
     cursor = conn.cursor()
-    cursor.execute("UPDATE endpoints SET status = 'online' WHERE LOWER(id) = LOWER(?)", (endpoint_id,))
+    ep_row = resolve_endpoint_canonical(cursor, endpoint_id)
+    canonical_id = ep_row["id"] if ep_row else endpoint_id
+
+    cursor.execute("UPDATE endpoints SET status = 'online' WHERE LOWER(id) = LOWER(?)", (canonical_id,))
     if cursor.rowcount == 0:
         conn.close()
         raise HTTPException(status_code=404, detail="Endpoint not found")
     conn.commit()
     conn.close()
 
-    sent = await manager.send_agent_command(endpoint_id, {"action": "unquarantine", "status": "online"})
+    sent = await manager.send_agent_command(canonical_id, {"action": "unquarantine", "status": "online"})
+    if not sent and canonical_id != endpoint_id:
+        await manager.send_agent_command(endpoint_id, {"action": "unquarantine", "status": "online"})
 
     await manager.broadcast_soc({
         "event": "endpoint_reconnected",
-        "endpoint_id": endpoint_id,
+        "endpoint_id": canonical_id,
         "status": "online",
         "agent_notified": sent
     })
     await manager.broadcast_soc({
         "event": "endpoint_status_changed",
-        "endpoint_id": endpoint_id,
+        "endpoint_id": canonical_id,
         "status": "online"
     })
-    return {"status": "success", "message": f"Endpoint {endpoint_id} restored to online network status.", "agent_notified": sent}
+    return {"status": "success", "message": f"Endpoint {canonical_id} restored to online network status.", "agent_notified": sent}
+
+@app.post("/api/auth/logout/client")
+@app.post("/api/client/logout")
+async def api_client_logout(req: Request):
+    try:
+        body = await req.json()
+    except Exception:
+        body = {}
+    cid = body.get("client_id") or "win-prod-01"
+    return await logout_endpoint(cid)
 
 @app.post("/api/fleet/endpoints/logout/{endpoint_id}")
 async def logout_endpoint(endpoint_id: str):
     conn = get_db()
     cursor = conn.cursor()
+    ep_row = resolve_endpoint_canonical(cursor, endpoint_id)
+    canonical_id = ep_row["id"] if ep_row else endpoint_id
+
     cursor.execute("""
         UPDATE endpoints 
         SET status = 'offline', cpu_usage = 0.0, memory_usage = 0.0, network_load = 0.0 
         WHERE LOWER(id) = LOWER(?) AND status != 'isolated'
-    """, (endpoint_id,))
+    """, (canonical_id,))
     conn.commit()
     conn.close()
 
     # Disconnect and close the agent WebSocket cleanly
-    await manager.disconnect_and_close_agent(endpoint_id, reason="User logged out")
+    await manager.disconnect_and_close_agent(canonical_id, reason="User logged out")
+    if canonical_id != endpoint_id:
+        await manager.disconnect_and_close_agent(endpoint_id, reason="User logged out")
 
     await manager.broadcast_soc({
         "event": "endpoint_status_changed",
-        "endpoint_id": endpoint_id,
+        "endpoint_id": canonical_id,
         "status": "offline"
     })
     await manager.broadcast_soc({
         "event": "endpoint_telemetry",
-        "client_id": endpoint_id,
+        "client_id": canonical_id,
         "cpu": 0.0,
         "memory": 0.0,
         "network": 0.0,
         "status": "offline"
     })
-    return {"status": "success", "message": f"Endpoint {endpoint_id} marked offline on logout."}
+    return {"status": "success", "message": f"Endpoint {canonical_id} successfully logged out."}
 
 @app.post("/api/fleet/endpoints/shutdown/{endpoint_id}")
 async def shutdown_endpoint(endpoint_id: str):
@@ -643,6 +993,15 @@ async def report_incident(report: IncidentReport):
     conn = get_db()
     cursor = conn.cursor()
 
+    # Resolve endpoint ID canonically (handles win-prod-01, WIN10-FINANCE-PRIMARY, win-WIN10-*, etc.)
+    ep_row = resolve_endpoint_canonical(cursor, report.endpoint_id)
+    if not ep_row:
+        cursor.execute("SELECT * FROM endpoints WHERE LOWER(os_type) LIKE '%windows%' OR LOWER(id) LIKE 'win%' LIMIT 1")
+        ep_fallback = cursor.fetchone()
+        if ep_fallback:
+            ep_row = dict(ep_fallback)
+    canonical_id = ep_row["id"] if ep_row else report.endpoint_id
+
     # Dynamic lookup against threat catalog
     cursor.execute("SELECT * FROM threat_catalog WHERE vector_key = ?", (report.vector_key,))
     threat = cursor.fetchone()
@@ -659,17 +1018,28 @@ async def report_incident(report: IncidentReport):
             endpoint_id, vector_key, attack_name, severity, details, anomaly_score, shap_top_features
         ) VALUES (?, ?, ?, ?, ?, ?, ?)
     """, (
-        report.endpoint_id, report.vector_key, attack_name, severity,
+        canonical_id, report.vector_key, attack_name, severity,
         report.details, report.anomaly_score, json.dumps(report.shap_top_features)
     ))
     incident_id = cursor.lastrowid
+
+    # Ensure endpoint is marked under_attack on SOC dashboard during an active attack
+    cursor.execute("""
+        UPDATE endpoints 
+        SET status = CASE WHEN status = 'isolated' THEN 'isolated' ELSE 'under_attack' END,
+            last_seen = CURRENT_TIMESTAMP,
+            cpu_usage = MAX(COALESCE(cpu_usage, 0.0), 82.5),
+            memory_usage = MAX(COALESCE(memory_usage, 0.0), 76.4),
+            network_load = MAX(COALESCE(network_load, 0.0), 22.4)
+        WHERE LOWER(id) = LOWER(?)
+    """, (canonical_id,))
     conn.commit()
     conn.close()
 
     alert_payload = {
         "event": "new_incident_alert",
         "incident_id": incident_id,
-        "endpoint_id": report.endpoint_id,
+        "endpoint_id": canonical_id,
         "attack_name": attack_name,
         "severity": severity,
         "details": report.details,
@@ -678,7 +1048,41 @@ async def report_incident(report: IncidentReport):
     }
 
     await manager.broadcast_soc(alert_payload)
-    return {"status": "success", "incident_id": incident_id, "attack_name": attack_name, "severity": severity}
+    await manager.broadcast_soc({
+        "event": "endpoint_status_changed",
+        "endpoint_id": canonical_id,
+        "status": "under_attack"
+    })
+    await manager.broadcast_soc({
+        "event": "endpoint_telemetry",
+        "client_id": canonical_id,
+        "cpu": 82.5,
+        "memory": 76.4,
+        "network": 22.4,
+        "status": "under_attack"
+    })
+
+    # Dispatch attack directive to connected agent daemon over WebSocket
+    sent = await manager.send_agent_command(canonical_id, {
+        "action": "simulate_attack",
+        "attack_type": report.vector_key,
+        "attack_name": attack_name,
+        "severity": severity,
+        "anomaly_score": report.anomaly_score,
+        "details": report.details,
+        "shap_top_features": report.shap_top_features
+    })
+    if not sent and canonical_id != report.endpoint_id:
+        await manager.send_agent_command(report.endpoint_id, {
+            "action": "simulate_attack",
+            "attack_type": report.vector_key,
+            "attack_name": attack_name,
+            "severity": severity,
+            "anomaly_score": report.anomaly_score,
+            "details": report.details,
+            "shap_top_features": report.shap_top_features
+        })
+    return {"status": "success", "incident_id": incident_id, "attack_name": attack_name, "severity": severity, "canonical_id": canonical_id}
 
 @app.post("/api/incidents/{incident_id}/execute-playbook")
 async def execute_playbook(incident_id: int):
@@ -751,20 +1155,173 @@ async def execute_playbook(incident_id: int):
     }
 
 @app.post("/api/incidents/resolve-active/{endpoint_id}")
-async def resolve_active_incidents(endpoint_id: str):
+async def resolve_active_incidents(endpoint_id: str, notify_agent: bool = True):
     conn = get_db()
     cursor = conn.cursor()
-    cursor.execute("UPDATE incident_logs SET resolved = 1 WHERE endpoint_id = ? AND resolved = 0", (endpoint_id,))
+    ep_row = resolve_endpoint_canonical(cursor, endpoint_id)
+    canonical_id = ep_row["id"] if ep_row else endpoint_id
+    host_val = ep_row.get("hostname", "") if ep_row else ""
+
+    cursor.execute("""
+        UPDATE incident_logs 
+        SET resolved = 1 
+        WHERE (LOWER(endpoint_id) = LOWER(?) OR LOWER(endpoint_id) = LOWER(?) OR LOWER(endpoint_id) = LOWER(?)) AND resolved = 0
+    """, (canonical_id, endpoint_id, host_val))
     updated_count = cursor.rowcount
+
+    # Also resolve fuzzy matches for this node
+    clean_id = canonical_id.lower().replace("win-", "").replace("lin-", "").replace("-", "")
+    cursor.execute("""
+        UPDATE incident_logs 
+        SET resolved = 1 
+        WHERE (LOWER(endpoint_id) LIKE ? OR LOWER(endpoint_id) LIKE ?) AND resolved = 0
+    """, (f"%{clean_id}%", f"%{canonical_id.lower()}%"))
+    updated_count += cursor.rowcount
+
+    # Restore clean normal baseline load on endpoint
+    cursor.execute("""
+        UPDATE endpoints
+        SET status = CASE WHEN status = 'isolated' THEN 'isolated' ELSE 'online' END,
+            cpu_usage = 14.2, memory_usage = 42.0, network_load = 1.8,
+            last_seen = CURRENT_TIMESTAMP
+        WHERE LOWER(id) = LOWER(?)
+    """, (canonical_id,))
     conn.commit()
     conn.close()
 
+    # Forward clear directive to agent daemon over WebSocket only if requested (prevents ping-pong loop)
+    if notify_agent:
+        await manager.send_agent_command(canonical_id, {
+            "action": "clear_attack",
+            "threat_name": "Active Threat"
+        })
+        if canonical_id != endpoint_id:
+            await manager.send_agent_command(endpoint_id, {
+                "action": "clear_attack",
+                "threat_name": "Active Threat"
+            })
+
     await manager.broadcast_soc({
         "event": "threat_cleared",
-        "endpoint_id": endpoint_id,
+        "endpoint_id": canonical_id,
         "resolved_count": updated_count
     })
-    return {"status": "success", "message": f"Active threat incidents cleared for {endpoint_id}.", "resolved_count": updated_count}
+    await manager.broadcast_soc({
+        "event": "endpoint_status_changed",
+        "endpoint_id": canonical_id,
+        "status": "online"
+    })
+    await manager.broadcast_soc({
+        "event": "endpoint_telemetry",
+        "client_id": canonical_id,
+        "cpu": 14.2,
+        "memory": 42.0,
+        "network": 1.8,
+        "status": "online"
+    })
+
+    return {"status": "success", "message": f"Active threat incidents cleared for {canonical_id}.", "resolved_count": updated_count}
+
+@app.post("/api/simulate_attack")
+async def api_simulate_attack(req: Request):
+    try:
+        body = await req.json()
+    except Exception:
+        body = {}
+    attack_type = body.get("attack_type", "ransomware_blackcat")
+    cid = body.get("client_id") or "win-prod-01"
+
+    report = IncidentReport(
+        endpoint_id=cid,
+        vector_key=attack_type,
+        details=f"Live simulated test attack [{str(attack_type).upper()}] triggered via Client HUD.",
+        anomaly_score=0.0482,
+        shap_top_features=[
+            {"name": "handles.nhandles", "value": 0.42, "impact": "negative"},
+            {"name": "pslist.nproc", "value": 0.38, "impact": "positive"},
+            {"name": "Flow Packets/s", "value": 0.29, "impact": "negative"},
+            {"name": "SYN Flag Count", "value": 0.18, "impact": "positive"},
+            {"name": "malfind.ninjections", "value": 0.15, "impact": "positive"}
+        ]
+    )
+    res = await report_incident(report)
+    return {"status": "success", "active_threat": attack_type, "incident": res}
+
+@app.post("/api/clear_attack")
+async def api_clear_attack(req: Request):
+    try:
+        body = await req.json()
+    except Exception:
+        body = {}
+    cid = body.get("client_id") or "win-prod-01"
+    return await resolve_active_incidents(cid)
+
+@app.get("/api/telemetry")
+async def get_server_telemetry(client_id: Optional[str] = None):
+    target_id = client_id or "win-prod-01"
+    conn = get_db()
+    cursor = conn.cursor()
+    ep_row = resolve_endpoint_canonical(cursor, target_id)
+    canonical_id = ep_row["id"] if ep_row else target_id
+
+    # Check if endpoint has active incidents
+    cursor.execute("""
+        SELECT attack_name, vector_key, anomaly_score, shap_top_features
+        FROM incident_logs
+        WHERE (LOWER(endpoint_id) = LOWER(?) OR LOWER(endpoint_id) = LOWER(?)) AND resolved = 0
+        ORDER BY id DESC LIMIT 1
+    """, (canonical_id, target_id))
+    active_inc = cursor.fetchone()
+
+    is_attacked = False
+    active_threat = None
+    cpu = 14.5
+    mem = 42.0
+    net = 1.2
+
+    if active_inc:
+        is_attacked = True
+        active_threat = active_inc["attack_name"] or active_inc["vector_key"]
+        cpu = 84.6
+        mem = 78.4
+        net = 18.6
+    elif ep_row and ep_row.get("status") == "under_attack":
+        is_attacked = True
+        active_threat = "ACTIVE THREAT DETECTED"
+        cpu = float(ep_row.get("cpu_usage") or 82.5)
+        mem = float(ep_row.get("memory_usage") or 76.4)
+        net = float(ep_row.get("network_load") or 22.4)
+    elif ep_row:
+        cpu = float(ep_row.get("cpu_usage") or 14.2)
+        mem = float(ep_row.get("memory_usage") or 42.0)
+        net = float(ep_row.get("network_load") or 1.8)
+
+    conn.close()
+    return {
+        "status": "success",
+        "client_id": canonical_id,
+        "is_attacked": is_attacked,
+        "active_threat": active_threat,
+        "cpu": cpu,
+        "memory": mem,
+        "network": net
+    }
+
+@app.get("/api/discover")
+async def get_server_discover():
+    outbound_ip = "127.0.0.1"
+    try:
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        s.connect(("8.8.8.8", 80))
+        outbound_ip = s.getsockname()[0]
+        s.close()
+    except Exception:
+        pass
+    return {
+        "status": "success",
+        "server_url": f"http://{outbound_ip}:8000",
+        "client_id": "win-prod-01"
+    }
 
 @app.delete("/api/incidents/clear")
 async def clear_all_incidents():
@@ -1105,6 +1662,7 @@ async def query_copilot(req: CopilotQuery):
 
     # Auto-persist key to database if new key provided
     if req.api_key and req.api_key != DEFAULT_GEMINI_KEY:
+        conn = None
         try:
             conn = get_db()
             cursor = conn.cursor()
@@ -1114,9 +1672,11 @@ async def query_copilot(req: CopilotQuery):
                 ON CONFLICT(config_key) DO UPDATE SET config_value = excluded.config_value, updated_at = CURRENT_TIMESTAMP
             """, (req.api_key,))
             conn.commit()
-            conn.close()
         except Exception:
             pass
+        finally:
+            if conn:
+                conn.close()
 
     if api_key:
         import urllib.request
@@ -1309,25 +1869,72 @@ async def websocket_soc(websocket: WebSocket):
     try:
         while True:
             data = await websocket.receive_text()
-            # Handle client heartbeat or commands
-            pass
+            try:
+                msg = json.loads(data)
+                if msg.get("type") in ["client_heartbeat", "heartbeat"] or msg.get("action") in ["client_heartbeat", "heartbeat"]:
+                    cid = msg.get("client_id") or "win-prod-01"
+                    st = msg.get("status", "online")
+                    cpu = float(msg.get("cpu", 14.2))
+                    mem = float(msg.get("memory", 42.0))
+                    net = float(msg.get("network", 1.8))
+                    conn = get_db()
+                    cursor = conn.cursor()
+                    cursor.execute("SELECT COUNT(*) as cnt FROM incident_logs WHERE LOWER(endpoint_id) = LOWER(?) AND resolved = 0", (cid,))
+                    active_cnt = cursor.fetchone()["cnt"]
+                    if st != "isolated":
+                        st = "under_attack" if (active_cnt > 0 or st == "under_attack") else "online"
+                    cursor.execute("""
+                        UPDATE endpoints 
+                        SET status = ?, cpu_usage = ?, memory_usage = ?, network_load = ?, last_seen = CURRENT_TIMESTAMP
+                        WHERE LOWER(id) = LOWER(?)
+                    """, (st, cpu, mem, net, cid))
+                    conn.commit()
+                    conn.close()
+                    await manager.broadcast_soc({
+                        "event": "endpoint_telemetry",
+                        "client_id": cid,
+                        "cpu": cpu,
+                        "memory": mem,
+                        "network": net,
+                        "status": st
+                    })
+            except Exception:
+                pass
     except WebSocketDisconnect:
         manager.disconnect_soc(websocket)
 
 @app.websocket("/ws/agent/{client_id}")
 async def websocket_agent(websocket: WebSocket, client_id: str):
-    await manager.connect_agent(client_id, websocket)
+    remote_host = websocket.client.host if websocket.client else "10.16.x.x"
     conn = get_db()
     cursor = conn.cursor()
-    cursor.execute("SELECT * FROM endpoints WHERE LOWER(id) = LOWER(?)", (client_id,))
-    matched_ep = cursor.fetchone()
-    if not matched_ep:
+    ep_row = resolve_endpoint_canonical(cursor, client_id, remote_host)
+    if not ep_row and (client_id.lower().startswith("win") or "windows" in client_id.lower()):
+        cursor.execute("SELECT * FROM endpoints WHERE LOWER(os_type) LIKE '%windows%' OR LOWER(id) LIKE 'win%' LIMIT 1")
+        ep_fallback = cursor.fetchone()
+        if ep_fallback:
+            ep_row = dict(ep_fallback)
+
+    canonical_id = ep_row["id"] if ep_row else client_id
+
+    await manager.connect_agent(canonical_id, websocket)
+    if canonical_id != client_id:
+        manager.agent_connections[client_id] = websocket
+
+    if not ep_row:
         clean_host = client_id.replace("win-", "").replace("kali-", "").replace("ubuntu-", "").upper()
         cursor.execute("""
-            INSERT INTO endpoints (id, hostname, ip_address, os_type, status, passcode)
-            VALUES (?, ?, '192.168.10.x', 'windows', 'offline', 'client123')
-        """, (client_id, clean_host))
-        conn.commit()
+            INSERT INTO endpoints (id, hostname, ip_address, os_type, status, passcode, last_seen, cpu_usage, memory_usage, network_load)
+            VALUES (?, ?, ?, 'windows', 'offline', 'client123', CURRENT_TIMESTAMP, 0.0, 0.0, 0.0)
+        """, (canonical_id, clean_host, remote_host))
+    else:
+        cursor.execute("""
+            UPDATE endpoints 
+            SET ip_address = CASE WHEN ip_address LIKE '%.x%' THEN ? ELSE ip_address END,
+                last_seen = CURRENT_TIMESTAMP
+            WHERE LOWER(id) = LOWER(?)
+        """, (remote_host, canonical_id))
+    conn.commit()
     conn.close()
 
     try:
@@ -1344,41 +1951,63 @@ async def websocket_agent(websocket: WebSocket, client_id: str):
                 
                 # Update Endpoint stats in SQLite
                 conn = get_db()
-                cursor = conn.cursor()
-                cursor.execute("SELECT status FROM endpoints WHERE LOWER(id) = LOWER(?)", (client_id,))
-                ep_row = cursor.fetchone()
-                prev_status = ep_row["status"] if ep_row else "offline"
+                try:
+                    cursor = conn.cursor()
+                    cursor.execute("SELECT status, hostname FROM endpoints WHERE LOWER(id) = LOWER(?)", (canonical_id,))
+                    cur_ep = cursor.fetchone()
+                    prev_status = cur_ep["status"] if cur_ep else "offline"
+                    host_val = cur_ep["hostname"] if cur_ep else ""
 
-                # If endpoint is marked offline in DB (user logged out), do NOT force it to online via telemetry!
-                if prev_status == "offline" or client_status in ["offline", "standby"]:
+                    cursor.execute("SELECT COUNT(*) as cnt FROM incident_logs WHERE (LOWER(endpoint_id) = LOWER(?) OR LOWER(endpoint_id) = LOWER(?)) AND resolved = 0", (canonical_id, host_val))
+                    active_inc_cnt = cursor.fetchone()["cnt"]
+
+                    if prev_status == "offline":
+                        # Endpoint was explicitly logged out or not yet authenticated.
+                        # Passive telemetry MUST NEVER bring an offline endpoint to online!
+                        new_status = "offline"
+                        cpu = 0.0
+                        mem = 0.0
+                        net = 0.0
+                        try:
+                            await websocket.send_json({"action": "client_logout", "status": "offline"})
+                        except Exception:
+                            pass
+                    elif client_status == "isolated" or prev_status == "isolated":
+                        new_status = "isolated"
+                    elif client_status in ["offline", "standby"]:
+                        new_status = "offline"
+                        cpu = 0.0
+                        mem = 0.0
+                        net = 0.0
+                    elif client_status == "under_attack" or active_inc_cnt > 0 or prev_status == "under_attack":
+                        new_status = "under_attack"
+                        cpu = max(cpu, 78.5)
+                        mem = max(mem, 74.2)
+                        net = max(net, 18.6)
+                    else:
+                        new_status = "online"
+
+                    cursor.execute("""
+                        UPDATE endpoints 
+                        SET cpu_usage = ?, memory_usage = ?, network_load = ?, status = ?, last_seen = CURRENT_TIMESTAMP
+                        WHERE LOWER(id) = LOWER(?)
+                    """, (cpu, mem, net, new_status, canonical_id))
+                    conn.commit()
+                finally:
                     conn.close()
-                    continue
 
-                if client_status == "isolated" or prev_status == "isolated":
-                    new_status = "isolated"
-                else:
-                    new_status = "online"
-
-                cursor.execute("""
-                    UPDATE endpoints 
-                    SET cpu_usage = ?, memory_usage = ?, network_load = ?, status = ?, last_seen = CURRENT_TIMESTAMP
-                    WHERE LOWER(id) = LOWER(?)
-                """, (cpu, mem, net, new_status, client_id))
-                conn.commit()
-                conn.close()
-
-                # If status transitioned from offline to online, broadcast status change event
-                if prev_status == "offline" and new_status == "online":
+                # If status transitioned, broadcast status change event
+                if prev_status != new_status:
                     await manager.broadcast_soc({
                         "event": "endpoint_status_changed",
-                        "endpoint_id": client_id,
-                        "status": "online"
+                        "endpoint_id": canonical_id,
+                        "status": new_status
                     })
 
                 # Broadcast to SOC dashboard
                 await manager.broadcast_soc({
                     "event": "endpoint_telemetry",
-                    "client_id": client_id,
+                    "client_id": canonical_id,
                     "cpu": cpu,
                     "memory": mem,
                     "network": net,
@@ -1388,7 +2017,7 @@ async def websocket_agent(websocket: WebSocket, client_id: str):
             # Real-time Threat Alert from local client forward pass
             elif msg.get("type") == "threat_alert":
                 report = IncidentReport(
-                    endpoint_id=client_id,
+                    endpoint_id=canonical_id,
                     vector_key=msg.get("vector_key", "custom_signature"),
                     details=msg.get("details", "Threat identified by local PyTorch engine"),
                     anomaly_score=msg.get("anomaly_score", 0.0),
@@ -1398,11 +2027,7 @@ async def websocket_agent(websocket: WebSocket, client_id: str):
 
             # Real-time Threat Clear from local client
             elif msg.get("type") in ["threat_cleared", "clear_threat"]:
-                conn = get_db()
-                cursor = conn.cursor()
-                cursor.execute("UPDATE incident_logs SET resolved = 1 WHERE LOWER(endpoint_id) = LOWER(?) AND resolved = 0", (client_id,))
-                conn.commit()
-                conn.close()
+                await resolve_active_incidents(canonical_id, notify_agent=False)
 
                 await manager.broadcast_soc({
                     "event": "threat_cleared",
@@ -1464,29 +2089,75 @@ async def websocket_agent(websocket: WebSocket, client_id: str):
     except WebSocketDisconnect:
         pass
     finally:
-        manager.disconnect_agent(client_id)
+        for k in [client_id, canonical_id]:
+            if manager.agent_connections.get(k) == websocket:
+                manager.disconnect_agent(k)
         conn = get_db()
         cursor = conn.cursor()
         cursor.execute("""
             UPDATE endpoints 
             SET status = 'offline', cpu_usage = 0.0, memory_usage = 0.0, network_load = 0.0 
             WHERE LOWER(id) = LOWER(?) AND status != 'isolated'
-        """, (client_id,))
+        """, (canonical_id,))
         conn.commit()
         conn.close()
 
         await manager.broadcast_soc({
             "event": "endpoint_status_changed",
-            "endpoint_id": client_id,
+            "endpoint_id": canonical_id,
+            "status": "offline"
+        })
+        await manager.broadcast_soc({
+            "event": "endpoint_telemetry",
+            "client_id": canonical_id,
+            "cpu": 0.0,
+            "memory": 0.0,
+            "network": 0.0,
             "status": "offline"
         })
 
 # ==========================================
 # 9. Automated Client Distribution & Installer Endpoints
 # ==========================================
-INSTALLER_EXE_PATH = os.path.join(ROOT_DIR, "CyberPulse_Client_Setup.exe") if os.path.exists(os.path.join(ROOT_DIR, "CyberPulse_Client_Setup.exe")) else os.path.join(BASE_DIR, "CyberPulse_Client_Setup.exe")
-CLIENT_ZIP_PATH = os.path.join(BASE_DIR, "client_enclave.zip") if os.path.exists(os.path.join(BASE_DIR, "client_enclave.zip")) else os.path.join(ROOT_DIR, "client_enclave.zip")
-INSTALL_PS1_PATH = os.path.join(BASE_DIR, "install.ps1") if os.path.exists(os.path.join(BASE_DIR, "install.ps1")) else os.path.join(ROOT_DIR, "install.ps1")
+INSTALLER_EXE_PATH = (
+    os.path.join(ROOT_DIR, "dist", "CyberPulse_Client_Setup.exe")
+    if os.path.exists(os.path.join(ROOT_DIR, "dist", "CyberPulse_Client_Setup.exe"))
+    else (
+        os.path.join(BASE_DIR, "CyberPulse_Client_Setup.exe")
+        if os.path.exists(os.path.join(BASE_DIR, "CyberPulse_Client_Setup.exe"))
+        else os.path.join(ROOT_DIR, "CyberPulse_Client_Setup.exe")
+    )
+)
+
+CLIENT_ZIP_PATH = (
+    os.path.join(ROOT_DIR, "backend", "client_enclave.zip")
+    if os.path.exists(os.path.join(ROOT_DIR, "backend", "client_enclave.zip"))
+    else (
+        os.path.join(ROOT_DIR, "client_enclave.zip")
+        if os.path.exists(os.path.join(ROOT_DIR, "client_enclave.zip"))
+        else os.path.join(ROOT_DIR, "dist", "client_enclave.zip")
+    )
+)
+
+INSTALL_PS1_PATH = (
+    os.path.join(ROOT_DIR, "scripts", "install.ps1")
+    if os.path.exists(os.path.join(ROOT_DIR, "scripts", "install.ps1"))
+    else (
+        os.path.join(BASE_DIR, "install.ps1")
+        if os.path.exists(os.path.join(BASE_DIR, "install.ps1"))
+        else os.path.join(ROOT_DIR, "install.ps1")
+    )
+)
+
+INSTALL_SH_PATH = (
+    os.path.join(ROOT_DIR, "install.sh")
+    if os.path.exists(os.path.join(ROOT_DIR, "install.sh"))
+    else (
+        os.path.join(BASE_DIR, "install.sh")
+        if os.path.exists(os.path.join(BASE_DIR, "install.sh"))
+        else os.path.join(ROOT_DIR, "scripts", "install.sh")
+    )
+)
 
 @app.api_route("/download/CyberPulse_Client_Setup.exe", methods=["GET", "HEAD"])
 def download_installer_exe():
@@ -1509,13 +2180,32 @@ def download_client_zip():
     raise HTTPException(status_code=404, detail="Client enclave package not found.")
 
 @app.api_route("/install.ps1", methods=["GET", "HEAD"])
-def get_install_ps1():
+def get_install_ps1(request: Request):
+    host_hdr = request.headers.get("host", "127.0.0.1:8000")
+    server_host = host_hdr.split(":")[0]
     if os.path.exists(INSTALL_PS1_PATH):
-        return FileResponse(INSTALL_PS1_PATH, media_type="text/plain")
+        with open(INSTALL_PS1_PATH, "r", encoding="utf-8") as f:
+            content = f.read()
+        modified = re.sub(r'\$ServerIP\s*=\s*"192\.168\.10\.3"', f'$ServerIP = "{server_host}"', content)
+        return Response(content=modified, media_type="text/plain; charset=utf-8")
     raise HTTPException(status_code=404, detail="Installer script not found.")
 
+@app.api_route("/install.sh", methods=["GET", "HEAD"])
+def get_install_sh(request: Request):
+    host_hdr = request.headers.get("host", "127.0.0.1:8000")
+    parts = host_hdr.split(":")
+    server_host = parts[0]
+    port = parts[1] if len(parts) > 1 else "8000"
+    if os.path.exists(INSTALL_SH_PATH):
+        with open(INSTALL_SH_PATH, "r", encoding="utf-8") as f:
+            content = f.read()
+        modified = content.replace('SERVER_IP="${SERVER_IP:-127.0.0.1}"', f'SERVER_IP="${{SERVER_IP:-{server_host}}}"')
+        modified = modified.replace('SERVER_PORT="${SERVER_PORT:-8000}"', f'SERVER_PORT="${{SERVER_PORT:-{port}}}"')
+        return Response(content=modified, media_type="text/x-shellscript; charset=utf-8")
+    raise HTTPException(status_code=404, detail="Linux installer script not found.")
+
 @app.get("/api/client/version")
-def get_client_version():
+def get_client_version(request: Request):
     """Returns current enclave client package version and checksum for automated client updates."""
     import hashlib
     sha = "unknown"
@@ -1525,21 +2215,23 @@ def get_client_version():
                 sha = hashlib.sha256(f.read()).hexdigest()[:16]
         except Exception:
             pass
+    base_url = str(request.base_url).rstrip("/")
     return {
-        "version": "2.3.0",
+        "version": "2.7.0",
         "hash": sha,
-        "download_url": "http://192.168.10.3:8000/download/client_enclave.zip",
+        "download_url": f"{base_url}/download/client_enclave.zip",
         "timestamp": datetime.utcnow().isoformat()
     }
 
 @app.post("/api/fleet/push-update")
-async def push_fleet_update():
+async def push_fleet_update(request: Request):
     """Broadcasts automated client update signal to all live agent connections."""
     count = 0
+    host_hdr = request.headers.get("host", "127.0.0.1:8000")
     cmd = {
         "action": "update_client",
-        "version": "2.3.0",
-        "download_url": "http://192.168.10.3:8000/download/client_enclave.zip"
+        "version": "2.7.0",
+        "download_url": f"http://{host_hdr}/download/client_enclave.zip"
     }
     for client_id, ws in list(manager.agent_connections.items()):
         try:
@@ -1549,51 +2241,122 @@ async def push_fleet_update():
             pass
     await manager.broadcast_soc({
         "event": "fleet_update_pushed",
-        "version": "2.3.0",
+        "version": "2.6.0",
         "target_count": count
     })
     return {"status": "success", "message": f"Update command broadcast to {count} connected client node(s).", "clients_notified": count}
 
 @app.api_route("/install", methods=["GET", "HEAD"])
-def get_onboarding_page():
-    from fastapi.responses import HTMLResponse
-    html_content = """<!DOCTYPE html>
+def get_onboarding_page(request: Request):
+    host_hdr = request.headers.get("host", "127.0.0.1:8000")
+    html_content = f"""<!DOCTYPE html>
 <html lang="en">
 <head>
   <meta charset="UTF-8">
-  <title>CYBER PULSE - Endpoint Client Onboarding</title>
+  <title>CYBER PULSE - Endpoint Client Onboarding Gateway</title>
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <link href="https://fonts.googleapis.com/css2?family=Outfit:wght@400;600;800&family=JetBrains+Mono:wght@400;700&display=swap" rel="stylesheet">
   <style>
-    body { margin:0; background:#070a10; color:#e2e8f0; font-family:'Outfit',sans-serif; display:flex; align-items:center; justify-content:center; min-height:100vh; }
-    .card { max-width:640px; width:90%; background:#0d121f; border:1px solid #1e293b; border-radius:18px; padding:36px; box-shadow:0 25px 50px -12px rgba(0,240,255,0.15); }
-    .badge { display:inline-block; padding:4px 12px; background:rgba(6,182,212,0.15); color:#22d3ee; border:1px solid rgba(6,182,212,0.4); border-radius:999px; font-size:12px; font-weight:700; text-transform:uppercase; margin-bottom:12px; }
-    h1 { margin:0 0 8px; font-size:26px; font-weight:800; color:#fff; }
-    p { color:#94a3b8; font-size:14px; line-height:1.6; margin:0 0 24px; }
-    .btn { display:flex; align-items:center; justify-content:center; gap:8px; padding:14px 24px; background:linear-gradient(135deg, #06b6d4, #3b82f6); color:#fff; text-decoration:none; font-weight:700; border-radius:12px; font-size:14px; text-transform:uppercase; letter-spacing:0.05em; transition:0.2s; box-shadow:0 10px 20px -5px rgba(6,182,212,0.4); }
-    .btn:hover { filter:brightness(1.15); transform:translateY(-1px); }
-    .cmd-box { background:#030712; border:1px solid #1f2937; border-radius:12px; padding:14px 18px; font-family:'JetBrains Mono',monospace; font-size:13px; color:#38bdf8; display:flex; justify-content:space-between; align-items:center; margin-top:20px; }
-    .copy-btn { background:#1e293b; border:none; color:#cbd5e1; padding:6px 12px; border-radius:6px; font-size:11px; cursor:pointer; font-weight:600; }
-    .copy-btn:hover { background:#334155; color:#fff; }
+    body {{ margin:0; background:#070a10; color:#e2e8f0; font-family:'Outfit',sans-serif; display:flex; align-items:center; justify-content:center; min-height:100vh; padding:20px; box-sizing:border-box; }}
+    .card {{ max-width:720px; width:100%; background:#0d121f; border:1px solid #1e293b; border-radius:18px; padding:32px; box-shadow:0 25px 50px -12px rgba(0,240,255,0.15); }}
+    .badge {{ display:inline-block; padding:4px 12px; background:rgba(6,182,212,0.15); color:#22d3ee; border:1px solid rgba(6,182,212,0.4); border-radius:999px; font-size:11px; font-weight:700; text-transform:uppercase; margin-bottom:12px; letter-spacing:0.05em; }}
+    h1 {{ margin:0 0 6px; font-size:24px; font-weight:800; color:#fff; }}
+    p {{ color:#94a3b8; font-size:13px; line-height:1.6; margin:0 0 16px; }}
+    .tabs {{ display:flex; gap:8px; border-bottom:1px solid #1e293b; margin-bottom:20px; }}
+    .tab-btn {{ background:transparent; border:none; color:#64748b; font-family:'Outfit',sans-serif; font-size:13px; font-weight:700; padding:10px 16px; cursor:pointer; border-bottom:2px solid transparent; transition:0.2s; }}
+    .tab-btn.active {{ color:#22d3ee; border-bottom-color:#22d3ee; }}
+    .tab-content {{ display:none; }}
+    .tab-content.active {{ display:block; }}
+    .btn {{ display:flex; align-items:center; justify-content:center; gap:8px; padding:12px 20px; background:linear-gradient(135deg, #06b6d4, #3b82f6); color:#fff; text-decoration:none; font-weight:700; border-radius:10px; font-size:13px; text-transform:uppercase; letter-spacing:0.05em; transition:0.2s; box-shadow:0 10px 20px -5px rgba(6,182,212,0.4); margin-bottom:10px; }}
+    .btn:hover {{ filter:brightness(1.15); transform:translateY(-1px); }}
+    .btn-secondary {{ background:#1e293b; border:1px solid #334155; color:#38bdf8; box-shadow:none; }}
+    .btn-secondary:hover {{ background:#334155; }}
+    .cmd-box {{ background:#030712; border:1px solid #1f2937; border-radius:10px; padding:12px 16px; font-family:'JetBrains Mono',monospace; font-size:12px; color:#38bdf8; display:flex; justify-content:space-between; align-items:center; margin-top:8px; word-break:break-all; }}
+    .copy-btn {{ background:#1e293b; border:none; color:#cbd5e1; padding:6px 12px; border-radius:6px; font-size:11px; cursor:pointer; font-weight:700; shrink:0; margin-left:12px; font-family:'Outfit',sans-serif; }}
+    .copy-btn:hover {{ background:#0284c7; color:#fff; }}
+    .note {{ margin-top:14px; font-size:12px; color:#10b981; font-weight:600; display:flex; align-items:center; gap:6px; }}
+    .grid2 {{ display:grid; grid-cols:1; gap:10px; margin-top:14px; }}
+    @media(min-width:540px) {{ .grid2 {{ grid-template-columns:1fr 1fr; }} }}
   </style>
 </head>
 <body>
   <div class="card">
-    <div class="badge">Enterprise Deployment Gateway</div>
-    <h1>Deploy CYBER PULSE Client Node</h1>
-    <p>Connect this machine to Central SOC Master at <strong>192.168.10.3:8000</strong>. Automated setup will configure the PyTorch telemetry sniffer and add the <strong>CYBER PULSE Client Dashboard</strong> icon to your Desktop.</p>
-    
-    <a href="/download/CyberPulse_Client_Setup.exe" class="btn">
-      &#11015; Download Client Installer (.exe)
-    </a>
+    <div class="badge">Enterprise Defense Gateway</div>
+    <h1>Deploy CYBER PULSE Defense Node</h1>
+    <p>Target SOC Master: <strong style="color:#38bdf8;">http://{host_hdr}</strong><br>Select your host machine operating system below for 1-click deployment.</p>
 
-    <div style="text-align:center; margin:20px 0 10px; color:#64748b; font-size:12px; text-transform:uppercase; font-weight:700;">&mdash; OR RUN IN POWERSHELL (ADMIN) &mdash;</div>
+    <!-- OS Selection Tabs -->
+    <div class="tabs">
+      <button class="tab-btn active" onclick="switchTab('win')">Windows 10 / 11</button>
+      <button class="tab-btn" onclick="switchTab('kali')">Kali Linux</button>
+      <button class="tab-btn" onclick="switchTab('ubuntu')">Ubuntu Linux</button>
+    </div>
 
-    <div class="cmd-box">
-      <span id="pscmd">irm http://192.168.10.3:8000/install.ps1 | iex</span>
-      <button class="copy-btn" onclick="navigator.clipboard.writeText(document.getElementById('pscmd').innerText); this.innerText='COPIED!'">COPY</button>
+    <!-- WINDOWS TAB -->
+    <div id="tab-win" class="tab-content active">
+      <div style="font-weight:700; font-size:12px; color:#cbd5e1; margin-bottom:4px;">Option A: 1-Click Automated Setup (PowerShell):</div>
+      <div class="cmd-box">
+        <span id="win-cmd">irm http://{host_hdr}/install.ps1 | iex</span>
+        <button class="copy-btn" onclick="copyCmd('win-cmd', this)">COPY</button>
+      </div>
+
+      <div style="font-weight:700; font-size:12px; color:#cbd5e1; margin:16px 0 8px;">Option B: Standalone Package Downloads:</div>
+      <div class="grid2">
+        <a href="/download/CyberPulse_Client_Setup.exe" class="btn">
+          &#11015; Installer (.exe)
+        </a>
+        <a href="/download/client_enclave.zip" class="btn btn-secondary">
+          &#128230; Archive (.zip)
+        </a>
+      </div>
+      <div class="note">&#10004; Configures local PyTorch sniffer & creates desktop shortcut 'CYBER PULSE Client Dashboard'.</div>
+    </div>
+
+    <!-- KALI LINUX TAB -->
+    <div id="tab-kali" class="tab-content">
+      <div style="font-weight:700; font-size:12px; color:#cbd5e1; margin-bottom:4px;">Option A: 1-Click Terminal Deployment:</div>
+      <div class="cmd-box">
+        <span id="kali-cmd">curl -sSL http://{host_hdr}/install.sh | bash</span>
+        <button class="copy-btn" onclick="copyCmd('kali-cmd', this)">COPY</button>
+      </div>
+
+      <div style="font-weight:700; font-size:12px; color:#cbd5e1; margin:16px 0 8px;">Option B: Download Portable Enclave:</div>
+      <a href="/download/client_enclave.zip" class="btn btn-secondary">
+        &#128230; Download client_enclave.zip
+      </a>
+      <div class="note">&#10004; Sets up virtual environment, installs PyTorch CPU, and configures Kali HUD launcher.</div>
+    </div>
+
+    <!-- UBUNTU TAB -->
+    <div id="tab-ubuntu" class="tab-content">
+      <div style="font-weight:700; font-size:12px; color:#cbd5e1; margin-bottom:4px;">Option A: 1-Click Terminal Deployment:</div>
+      <div class="cmd-box">
+        <span id="ubu-cmd">curl -sSL http://{host_hdr}/install.sh | bash</span>
+        <button class="copy-btn" onclick="copyCmd('ubu-cmd', this)">COPY</button>
+      </div>
+
+      <div style="font-weight:700; font-size:12px; color:#cbd5e1; margin:16px 0 8px;">Option B: Download Portable Enclave:</div>
+      <a href="/download/client_enclave.zip" class="btn btn-secondary">
+        &#128230; Download client_enclave.zip
+      </a>
+      <div class="note">&#10004; Compatible with Ubuntu 20.04, 22.04 LTS, and 24.04 LTS.</div>
     </div>
   </div>
+
+  <script>
+    function switchTab(os) {{
+      document.querySelectorAll('.tab-btn').forEach(b => b.classList.remove('active'));
+      document.querySelectorAll('.tab-content').forEach(c => c.classList.remove('active'));
+      event.target.classList.add('active');
+      document.getElementById('tab-' + os).classList.add('active');
+    }}
+    function copyCmd(id, btn) {{
+      const text = document.getElementById(id).innerText;
+      navigator.clipboard.writeText(text);
+      btn.innerText = 'COPIED!';
+      setTimeout(() => btn.innerText = 'COPY', 2000);
+    }}
+  </script>
 </body>
 </html>"""
     return HTMLResponse(content=html_content)
@@ -1615,7 +2378,7 @@ if os.path.exists(os.path.join(FRONTEND_DIST, "assets")):
 def read_root():
     index_file = os.path.join(FRONTEND_DIST, "index.html")
     if os.path.exists(index_file):
-        return FileResponse(index_file)
+        return FileResponse(index_file, headers={"Cache-Control": "no-cache, no-store, must-revalidate", "Pragma": "no-cache", "Expires": "0"})
     return {
         "status": "online",
         "service": "CYBER PULSE Central SOC Master API Server",
@@ -1631,12 +2394,12 @@ def catch_all_routes(full_path: str):
         asset_rel = full_path.split("assets/", 1)[1]
         asset_file = os.path.join(FRONTEND_DIST, "assets", asset_rel)
         if os.path.exists(asset_file):
-            return FileResponse(asset_file)
-    if full_path.startswith("api") or full_path.startswith("ws") or full_path.startswith("docs") or full_path.startswith("openapi.json") or full_path.startswith("download") or full_path == "install.ps1" or full_path == "install":
+            return FileResponse(asset_file, headers={"Cache-Control": "no-cache, must-revalidate"})
+    if full_path.startswith("api") or full_path.startswith("ws") or full_path.startswith("docs") or full_path.startswith("openapi.json") or full_path.startswith("download") or full_path == "install.ps1" or full_path == "install.sh" or full_path == "install":
         raise HTTPException(status_code=404, detail=f"API route /{full_path} not found")
     index_file = os.path.join(FRONTEND_DIST, "index.html")
     if os.path.exists(index_file):
-        return FileResponse(index_file)
+        return FileResponse(index_file, headers={"Cache-Control": "no-cache, no-store, must-revalidate", "Pragma": "no-cache", "Expires": "0"})
     return {
         "status": "online",
         "service": "CYBER PULSE Central SOC Master API Server",
@@ -1645,4 +2408,4 @@ def catch_all_routes(full_path: str):
     }
 
 if __name__ == "__main__":
-    uvicorn.run("server_api:app", host="0.0.0.0", port=8000, reload=False)
+    uvicorn.run(app, host="0.0.0.0", port=8000)

@@ -11,7 +11,7 @@
 [![FastAPI](https://img.shields.io/badge/FastAPI-0.109+-009688?logo=fastapi&logoColor=white)](https://fastapi.tiangolo.com/)
 [![React](https://img.shields.io/badge/React-18.2+-61DAFB?logo=react&logoColor=black)](https://react.dev/)
 [![Three.js](https://img.shields.io/badge/Three.js-3D%20Globe-black?logo=three.js&logoColor=white)](https://threejs.org/)
-[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+[![License: Proprietary](https://img.shields.io/badge/License-Proprietary-red.svg)](LICENSE)
 
 [Live Features](#key-features) • [Client Installation Links](#-client-installation-links--deployment-methods) • [Quickstart Guide](#-quickstart-step-by-step-guide) • [Architecture](#-system-architecture) • [Attack Testing Suite](#-attack-simulation--testing-suite-10-scenarios) • [API & Credentials](#-default-credentials--port-mappings)
 
@@ -58,7 +58,7 @@ Unlike legacy signature-based antiviruses, CYBER PULSE pairs **client-side PyTor
 
 CYBER PULSE supports **5 seamless deployment methods** to install and connect client nodes to your Central SOC Master Server.
 
-> **Note**: Replace `192.168.10.3` or `localhost` with your actual Central SOC Master Server IP or domain name.
+> **Note**: Central SOC Master Server IP is configured to `10.97.25.2` (or `localhost` for local debugging). Replace with your actual Central SOC Master Server IP if the network changes.
 
 ### 1. ⚡ 1-Line Automated PowerShell Network Installer (Recommended for Remote Windows)
 On any Windows machine on your network, open **PowerShell** (as Administrator) and run:
@@ -411,10 +411,12 @@ npm start
 
 ## 🛠️ Repository Directory Structure
 
-```
+```text
 CYBER_PULSE/
-├── backend/
-│   ├── server_api.py            # Central SOC Master FastAPI Server & WebSockets
+├── assets/                      # Graphic assets, branding, and platform icons
+│   └── cyberpulse_server.ico    # Official Central SOC Master shield icon
+├── backend/                     # Central SOC Master FastAPI Server & WebSockets
+│   ├── server_api.py            # Central SOC Master FastAPI Server & WebSockets (Port 8000)
 │   ├── db_init.py               # SQLite Schema, GRC Policies & Threat Catalog
 │   ├── cyberpulse_core.db       # Primary SOC Database (generated on db_init)
 │   ├── fl_metrics.db            # Federated Learning Performance Tracking
@@ -427,40 +429,58 @@ CYBER_PULSE/
 │   └── zeroday_config.json
 ├── client_enclave/              # Standalone Portable Endpoint Package
 │   ├── client_sniffer.py        # PyTorch Telemetry Sniffer Daemon
-│   ├── client_server.py         # Lightweight Web Server for Client HUD
+│   ├── client_server.py         # Lightweight Web Server for Client HUD (Port 5174)
 │   ├── start_client.bat         # One-Click Client Launcher (Windows)
 │   ├── start_client.sh          # One-Click Client Launcher (Linux / Kali)
 │   ├── install_client_node.bat  # Automated Virtual Environment Setup
 │   ├── requirements.txt         # Client Enclave Dependencies
 │   └── web/                     # Pre-bundled Standalone Client Dashboard UI
+├── core/                        # Core Neural Architectures & Metrics Subsystem
+│   ├── models.py                # Transformer, BiLSTM, Autoencoder & Hybrid models
+│   └── metrics_logger.py        # SQLite FL evaluation & benchmark persistence
 ├── desktop/                     # Electron Desktop Application
-│   ├── main.js                  # Electron Main Process
+│   ├── main.js                  # Electron Main Process (Instant Splash & Window Management)
 │   ├── package.json             # Desktop App Configuration
 │   └── frontend/                # React + Three.js Source Code
+├── dist/                        # Compiled Binaries & Release Distribution Archives
+│   ├── CyberPulse_Client_Setup.exe    # Standalone GUI Client Installer
+│   ├── CyberPulse_Server_Dashboard.exe # Standalone GUI SOC Master Launcher
+│   └── client_enclave.zip       # Portable Client Node ZIP Archive
 ├── evaluation/                  # Model Evaluation & Confusion Matrix Generators
 │   ├── evaluate_test_sets.py
 │   ├── explain_shap.py
 │   └── generate_all_confusion_matrices.py
+├── launchers/                   # One-Click Launchers & Operational Scripts
+│   ├── create_desktop_shortcuts.bat # Creates Desktop Shortcuts for SOC Master & Client
+│   ├── launch_server_silent.vbs # Silent background launcher (no console window)
+│   ├── launch_server_webapp.bat # Borderless native app mode SOC launcher
+│   ├── start_client.bat         # One-click Client Node launcher
+│   ├── start_cyberpulse.bat     # All-in-one SOC Server + Sniffer launcher
+│   ├── start_server.bat         # One-click SOC Server backend launcher
+│   └── start_server_desktop.bat # Native Electron Desktop application launcher
+├── scripts/                     # Provisioning & Environment Setup Scripts
+│   ├── install.ps1              # 1-Line Automated PowerShell Network Installer
+│   └── setup_node.ps1           # Portable Node.js environment bootstrap script
+├── sniffer/                     # Host Telemetry Sniffing & Live Packet Analysis
+│   └── live_sniffer.py          # Real-time multi-modal telemetry sniffer daemon
 ├── testattack/                  # 10 Attack Simulation Scripts & Test Suite
 │   ├── 01_net_syn_flood.py ... 10_zeroday_hybrid_beacon.py
 │   ├── run_all_tests.py
 │   └── clear_attack.py
-├── tools/                       # Build Tools & Installer Compilers
+├── tools/                       # Build Tools, Specs & Shortcut Builders
 │   ├── client_installer_gui.py  # Source for CyberPulse_Client_Setup.exe
+│   ├── server_launcher_gui.py   # Source for CyberPulse_Server_Dashboard.exe
+│   ├── create_server_shortcut.ps1 # Desktop Shortcut Builder
 │   └── build_db_diagram.py
 ├── training/                    # Federated Learning & Training Pipelines
 │   ├── server.py                # FL Aggregation Server (FedAvg / FedProx)
 │   ├── client.py                # FL Client Training Routine
 │   ├── train_autoencoder.py     # Zero-Day Model Trainer
 │   └── train_fusion.py          # Cross-Modal Fusion Trainer
-├── install.ps1                  # 1-Line Automated PowerShell Network Installer
-├── CyberPulse_Client_Setup.exe  # Compiled Windows Client Setup Executable
-├── start_server.bat             # One-Click SOC Server Launcher
-├── start_client.bat             # One-Click Client Node Launcher
-├── start_cyberpulse.bat         # All-in-One Full Platform Launcher
-├── launch_server_webapp.bat     # Borderless WebApp SOC Window Launcher
-├── models.py                    # Neural Network Architectures
-├── live_sniffer.py              # Root Telemetry Sniffer Daemon
+├── .gitignore                   # Git exclusion rules
+├── FOLDER_STRUCTURE.md          # Comprehensive Architecture & Directory Documentation
+├── LICENSE                      # Proprietary Software License & Legal Notice
+├── README.md                    # Primary documentation & quickstart guide
 └── requirements.txt             # Unified Project Python Dependencies
 ```
 
@@ -495,9 +515,9 @@ CYBER_PULSE/
 
 ---
 
-## 📄 License
+## 📄 License & Intellectual Property
 
-This project is licensed under the **MIT License** — see the [LICENSE](LICENSE) file for details.
+This project is proprietary and confidential. All rights are reserved by the **CYBER PULSE Project** team. Unauthorized use, reproduction, copying, distribution, or deployment by third parties is strictly prohibited and subject to legal prosecution, statutory fines, and financial penalties — see the [LICENSE](LICENSE) file for complete terms.
 
 ---
 

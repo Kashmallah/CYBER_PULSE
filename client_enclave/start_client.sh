@@ -7,7 +7,7 @@ cd "$DIR"
 
 CLIENT_ID="${1:-kali-secops-01}"
 OS_TYPE="${2:-kali}"
-SERVER_WS="${3:-ws://192.168.10.3:8000/ws/agent}"
+SERVER_WS="${3:-ws://10.97.25.2:8000/ws/agent}"
 
 echo "======================================================================"
 echo "          CYBER PULSE ENDPOINT CLIENT ENCLAVE v2.0 (POSIX)"

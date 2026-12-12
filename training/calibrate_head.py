@@ -10,6 +10,9 @@ import pandas as pd
 ROOT_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 if ROOT_DIR not in sys.path:
     sys.path.insert(0, ROOT_DIR)
+CORE_DIR = os.path.join(ROOT_DIR, 'core')
+if CORE_DIR not in sys.path:
+    sys.path.insert(0, CORE_DIR)
 
 from models import NetworkAttentionModel
 from metrics_logger import compute_all_metrics, log_metrics_to_db

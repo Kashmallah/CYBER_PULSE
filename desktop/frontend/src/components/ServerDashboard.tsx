@@ -27,8 +27,11 @@ export const ServerDashboard: React.FC = () => {
   const { themeMode, isLight, setThemeMode, toggleLightDark } = useTheme();
   const [activeView, setActiveView] = useState<string>('overview');
   const [serverUrl, setServerUrl] = useState<string>(() => {
+    if (typeof window !== 'undefined' && window.location.protocol.startsWith('http')) {
+      return window.location.origin;
+    }
     const saved = localStorage.getItem('cp_server_url');
-    if (saved && !saved.startsWith('file:')) return saved;
+    if (saved && !saved.startsWith('file:') && !saved.includes('192.168.10.3') && !saved.includes('10.16.28.229')) return saved;
     const proto = window.location.protocol.startsWith('http') ? window.location.protocol : 'http:';
     const host = window.location.hostname || '127.0.0.1';
     return `${proto}//${host}:8000`;
@@ -110,6 +113,17 @@ export const ServerDashboard: React.FC = () => {
         const data = JSON.parse(event.data);
         if (!data) return;
 
+        const matchesEp = (targetId?: string, epId?: string, epHostname?: string) => {
+          if (!targetId) return false;
+          const t = targetId.toLowerCase().replace(/[^a-z0-9]/g, '');
+          const id = (epId || '').toLowerCase().replace(/[^a-z0-9]/g, '');
+          const h = (epHostname || '').toLowerCase().replace(/[^a-z0-9]/g, '');
+          return t === id || t === h || 
+            (t.includes('prod') && (id.includes('prod') || h.includes('prod'))) || 
+            (t.includes('win10') && (id.includes('win10') || h.includes('win10'))) || 
+            (t.includes('finance') && (id.includes('finance') || h.includes('finance')));
+        };
+
         if (
           data.event === 'new_incident_alert' ||
           data.event === 'threat_cleared' ||
@@ -123,10 +137,18 @@ export const ServerDashboard: React.FC = () => {
           data.event === 'endpoint_shutdown'
         ) {
           if (data.event === 'endpoint_status_changed' && data.endpoint_id) {
-            setEndpoints(prev => prev.map(ep => ep.id.toLowerCase() === data.endpoint_id.toLowerCase() ? { ...ep, status: data.status } : ep));
+            setEndpoints(prev => prev.map(ep => matchesEp(data.endpoint_id, ep.id, ep.hostname) ? { ...ep, status: data.status } : ep));
           }
           if (data.event === 'endpoint_reconnected' && data.endpoint_id) {
-            setEndpoints(prev => prev.map(ep => ep.id.toLowerCase() === data.endpoint_id.toLowerCase() ? { ...ep, status: 'online' } : ep));
+            setEndpoints(prev => prev.map(ep => matchesEp(data.endpoint_id, ep.id, ep.hostname) ? { ...ep, status: 'online' } : ep));
+          }
+          if (data.event === 'threat_cleared' && (data.endpoint_id || data.client_id)) {
+            const target = data.endpoint_id || data.client_id;
+            setEndpoints(prev => prev.map(ep => matchesEp(target, ep.id, ep.hostname) ? { ...ep, status: 'online', cpu_usage: 14.2, memory_usage: 42.0, network_load: 1.8 } : ep));
+          }
+          if (data.event === 'new_incident_alert' && (data.endpoint_id || data.incident?.endpoint_id)) {
+            const target = data.endpoint_id || data.incident?.endpoint_id;
+            setEndpoints(prev => prev.map(ep => matchesEp(target, ep.id, ep.hostname) ? { ...ep, status: 'under_attack', cpu_usage: Math.max(ep.cpu_usage || 0, 82.5), memory_usage: Math.max(ep.memory_usage || 0, 76.4), network_load: Math.max(ep.network_load || 0, 22.4) } : ep));
           }
           if (data.event === 'incident_resolved') {
             setIncidents(prev => prev.map(i => (i.id === data.incident_id || (data.endpoint_id && i.endpoint_id.toLowerCase() === data.endpoint_id.toLowerCase())) ? { ...i, resolved: 1, playbook_executed: data.playbook || 'SOAR Playbook Executed' } : i));
@@ -137,7 +159,7 @@ export const ServerDashboard: React.FC = () => {
         } else if (data.event === 'fl_training_started') {
           setIsFLTraining(true);
         } else if (data.event === 'endpoint_telemetry') {
-          setEndpoints(prev => prev.map(ep => ep.id.toLowerCase() === data.client_id.toLowerCase() ? {
+          setEndpoints(prev => prev.map(ep => matchesEp(data.client_id, ep.id, ep.hostname) ? {
             ...ep,
             cpu_usage: data.cpu,
             memory_usage: data.memory,
@@ -327,6 +349,7 @@ export const ServerDashboard: React.FC = () => {
         themeMode={themeMode}
         isLight={isLight}
         onToggleTheme={toggleLightDark}
+        incidents={incidents}
       />
 
       {/* Main Content Body */}
@@ -423,14 +446,16 @@ export const ServerDashboard: React.FC = () => {
                               <div className="text-[10px] text-slate-400">{ep.ip_address} • {ep.location_name}</div>
                             </div>
 
-                            <span className={`text-[9px] font-bold px-2 py-0.5 rounded border uppercase ${
-                              ep.status === 'online'
-                                ? 'bg-emerald-950 border-emerald-500/60 text-emerald-400'
-                                : ep.status === 'isolated'
-                                  ? 'bg-rose-950 border-rose-500/60 text-rose-400 animate-pulse'
-                                  : 'bg-slate-800 border-slate-700 text-slate-400'
+                            <span className={`text-[9px] font-bold px-2 py-0.5 rounded border uppercase transition-all duration-300 ${
+                              ep.status === 'under_attack'
+                                ? 'bg-rose-950/90 border-rose-500 text-rose-300 font-extrabold animate-pulse shadow-lg shadow-rose-950/80 ring-1 ring-rose-500'
+                                : ep.status === 'online'
+                                  ? 'bg-emerald-950 border-emerald-500/60 text-emerald-400'
+                                  : ep.status === 'isolated'
+                                    ? 'bg-red-950 border-red-500/60 text-red-400 animate-pulse'
+                                    : 'bg-slate-800 border-slate-700 text-slate-400'
                             }`}>
-                              {ep.status}
+                              {ep.status === 'under_attack' ? 'UNDER ATTACK' : ep.status}
                             </span>
                           </div>
 
@@ -636,6 +661,7 @@ export const ServerDashboard: React.FC = () => {
             onDelete={handleDelete}
             onAddEndpoint={handleAddEndpoint}
             onPushUpdate={handlePushUpdate}
+            serverUrl={serverUrl}
           />
         )}
 

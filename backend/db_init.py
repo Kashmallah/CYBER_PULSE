@@ -290,7 +290,7 @@ def init_db():
 
     # Seed Default Heterogeneous Endpoints (Enterprise Departments)
     default_endpoints = [
-        ("win-prod-01", "WIN10-FINANCE-01", "192.168.1.105", "Windows 10", "offline", "client123", 0.0, 0.0, 0.0, 38.9072, -77.0369, "Finance & Billing Enclave"),
+        ("win-prod-01", "WIN10-FINANCE-PRIMARY", "192.168.229.132", "Windows 10", "offline", "client123", 0.0, 0.0, 0.0, 38.9072, -77.0369, "Finance & Billing Enclave"),
         ("kali-sec-01", "KALI-PENTEST-NODE", "192.168.1.188", "Kali Linux", "offline", "client123", 0.0, 0.0, 0.0, 51.5074, -0.1278, "SecOps & Threat Intel Core"),
         ("ubuntu-srv-01", "UBUNTU-NET-CLUSTER-1", "192.168.1.210", "Ubuntu 22.04", "offline", "client123", 0.0, 0.0, 0.0, 48.8566, 2.3522, "DevOps & Cloud Core"),
         ("ubuntu-srv-02", "UBUNTU-NET-CLUSTER-2", "192.168.1.211", "Ubuntu 22.04", "offline", "client123", 0.0, 0.0, 0.0, 35.6762, 139.6503, "R&D Neural Computing Lab"),

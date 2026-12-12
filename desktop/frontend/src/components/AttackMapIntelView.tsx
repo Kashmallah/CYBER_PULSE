@@ -154,7 +154,7 @@ export const AttackMapIntelView: React.FC<AttackMapIntelViewProps> = ({
                   <div className="grid grid-cols-3 gap-1 text-[9px] text-slate-400 pt-1 border-t border-slate-800/80">
                     <div>CPU: <strong className="text-cyan-400">{ep.cpu_usage || 0}%</strong></div>
                     <div>RAM: <strong className="text-purple-400">{ep.memory_usage || 0}%</strong></div>
-                    <div>STATUS: <strong className="text-emerald-400">{ep.status}</strong></div>
+                    <div>STATUS: <strong className={ep.status === 'under_attack' ? 'text-rose-400 font-extrabold animate-pulse' : ep.status === 'isolated' ? 'text-red-400' : ep.status === 'online' ? 'text-emerald-400' : 'text-slate-500'}>{ep.status === 'under_attack' ? 'UNDER ATTACK' : ep.status}</strong></div>
                   </div>
                 </div>
               ))}

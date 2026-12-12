@@ -1,15 +1,24 @@
 # ======================================================================
 # CYBER PULSE Client Enclave 1-Line Automated Network Installer
-# Usage: irm http://192.168.10.3:8000/install.ps1 | iex
+# Usage: irm http://10.97.25.2:8000/install.ps1 | iex
 # ======================================================================
 $ErrorActionPreference = "Stop"
 
-$ServerIP = "192.168.10.3"
+if (-not $ServerIP) {
+    if (Test-NetConnection -ComputerName "10.97.25.2" -Port 8000 -InformationLevel Quiet -WarningAction SilentlyContinue) {
+        $ServerIP = "10.97.25.2"
+    } elseif (Test-NetConnection -ComputerName "192.168.229.1" -Port 8000 -InformationLevel Quiet -WarningAction SilentlyContinue) {
+        $ServerIP = "192.168.229.1"
+    } else {
+        $ServerIP = "10.97.25.2"
+    }
+}
 $ServerHttp = "http://${ServerIP}:8000"
 $ZipUrl = "${ServerHttp}/download/client_enclave.zip"
-$TargetDir = Join-Path $env:ProgramData "CyberPulse"
-if (-not (Test-Path "C:\ProgramData")) {
-    $TargetDir = Join-Path $env:LocalAppData "CyberPulse"
+$TargetDir = Join-Path $env:LocalAppData "CyberPulse"
+
+if (-not $ClientId) {
+    $ClientId = "win-prod-01"
 }
 
 Write-Host "======================================================================" -ForegroundColor Cyan
@@ -17,7 +26,7 @@ Write-Host "       CYBER PULSE AUTOMATED CLIENT NODE DEPLOYMENT" -ForegroundColo
 Write-Host "======================================================================" -ForegroundColor Cyan
 Write-Host " Target SOC Master: $ServerHttp" -ForegroundColor White
 Write-Host " Install Directory: $TargetDir" -ForegroundColor White
-Write-Host " Host Identifier:   win-$env:COMPUTERNAME" -ForegroundColor White
+Write-Host " Host Identifier:   $ClientId (WIN10-FINANCE-01)" -ForegroundColor White
 Write-Host ""
 
 # 1. Prepare Target Directory
@@ -54,22 +63,39 @@ $VenvPyw = Join-Path $VenvDir "Scripts\pythonw.exe"
 
 if (-not (Test-Path $VenvPy)) {
     Write-Host "      Initializing dedicated virtual environment (.venv)..." -ForegroundColor Yellow
-    python -m venv $VenvDir
+    python -m venv --system-site-packages $VenvDir
 }
 
 if (-not (Test-Path $VenvPyw)) {
     $VenvPyw = $VenvPy
 }
 
-Write-Host "[4/5] Installing lightweight PyTorch inference runtime & telemetry modules..." -ForegroundColor Yellow
-& $VenvPy -m pip install --upgrade pip --quiet
-& $VenvPy -m pip install torch --index-url https://download.pytorch.org/whl/cpu --no-warn-script-location
-& $VenvPy -m pip install -r (Join-Path $TargetDir "requirements.txt") --quiet
+$depsCheck = & $VenvPy -c "import torch, psutil, websockets; print('OK')" 2>$null
+if ($depsCheck -ne "OK") {
+    Write-Host "[4/5] Installing lightweight PyTorch inference runtime & telemetry modules..." -ForegroundColor Yellow
+    & $VenvPy -m pip install --upgrade pip --quiet
+    & $VenvPy -m pip install torch --index-url https://download.pytorch.org/whl/cpu --no-warn-script-location
+    & $VenvPy -m pip install -r (Join-Path $TargetDir "requirements.txt") --quiet
+} else {
+    Write-Host "[4/5] Enclave PyTorch & machine learning dependencies verified active." -ForegroundColor Green
+}
 
 # 5. Create Configured Launcher & Desktop Shortcut
 Write-Host "[5/5] Creating Desktop Shortcut 'CYBER PULSE Client Dashboard'..." -ForegroundColor Yellow
 
-$ClientId = "win-$env:COMPUTERNAME"
+if (-not $ClientId) {
+    $ClientId = "win-prod-01"
+}
+
+# Persist target server configuration
+$CfgPath = Join-Path $TargetDir "client_config.json"
+$CfgObj = @{
+    server_url = "http://${ServerIP}:8000"
+    client_id = $ClientId
+    is_logged_in = $false
+}
+$CfgObj | ConvertTo-Json | Set-Content -Path $CfgPath -Encoding UTF8
+
 $BatPath = Join-Path $TargetDir "start_client_configured.bat"
 $BatContent = @"
 @echo off
@@ -90,11 +116,12 @@ if not exist "%PYW_CMD%" (
     where pythonw >nul 2>&1 && set "PYW_CMD=pythonw" || set "PYW_CMD=python"
 )
 
-:: 1. Ensure Local Sniffer Daemon is running on port 9099
-netstat -ano | findstr ":9099" | findstr "LISTENING" >nul 2>&1
-if %ERRORLEVEL% NEQ 0 (
-    start "" "%PYW_CMD%" client_sniffer.py --client_id %CLIENT_ID% --os_type %OS_TYPE% --server_ws %SERVER_WS%
+:: 1. Cleanly restart Local Sniffer Daemon with current SOC Master endpoint (Port 9099)
+for /f "tokens=5" %%a in ('netstat -aon ^| findstr ":9099" ^| findstr "LISTENING"') do (
+    taskkill /F /PID %%a >nul 2>&1
 )
+timeout /t 1 >nul 2>&1
+start "" "%PYW_CMD%" client_sniffer.py --client_id %CLIENT_ID% --os_type %OS_TYPE% --server_ws %SERVER_WS%
 
 :: 2. Ensure Local Web UI Server is running on port 5174
 netstat -ano | findstr ":5174" | findstr "LISTENING" >nul 2>&1
@@ -107,33 +134,33 @@ if %ERRORLEVEL% NEQ 0 (
 set "APP_URL=http://localhost:5174/client"
 
 if exist "%ProgramFiles(x86)%\Microsoft\Edge\Application\msedge.exe" (
-    start "" "%ProgramFiles(x86)%\Microsoft\Edge\Application\msedge.exe" --app=%APP_URL% --window-size=1360,860
+    start "" "%ProgramFiles(x86)%\Microsoft\Edge\Application\msedge.exe" --disable-gpu --disable-software-rasterizer --app=%APP_URL% --window-size=1360,860
     exit /b 0
 )
 if exist "%ProgramFiles%\Microsoft\Edge\Application\msedge.exe" (
-    start "" "%ProgramFiles%\Microsoft\Edge\Application\msedge.exe" --app=%APP_URL% --window-size=1360,860
+    start "" "%ProgramFiles%\Microsoft\Edge\Application\msedge.exe" --disable-gpu --disable-software-rasterizer --app=%APP_URL% --window-size=1360,860
     exit /b 0
 )
 if exist "%ProgramFiles%\Google\Chrome\Application\chrome.exe" (
-    start "" "%ProgramFiles%\Google\Chrome\Application\chrome.exe" --app=%APP_URL% --window-size=1360,860
+    start "" "%ProgramFiles%\Google\Chrome\Application\chrome.exe" --disable-gpu --disable-software-rasterizer --app=%APP_URL% --window-size=1360,860
     exit /b 0
 )
 if exist "%ProgramFiles(x86)%\Google\Chrome\Application\chrome.exe" (
-    start "" "%ProgramFiles(x86)%\Google\Chrome\Application\chrome.exe" --app=%APP_URL% --window-size=1360,860
+    start "" "%ProgramFiles(x86)%\Google\Chrome\Application\chrome.exe" --disable-gpu --disable-software-rasterizer --app=%APP_URL% --window-size=1360,860
     exit /b 0
 )
 if exist "%LocalAppData%\Google\Chrome\Application\chrome.exe" (
-    start "" "%LocalAppData%\Google\Chrome\Application\chrome.exe" --app=%APP_URL% --window-size=1360,860
+    start "" "%LocalAppData%\Google\Chrome\Application\chrome.exe" --disable-gpu --disable-software-rasterizer --app=%APP_URL% --window-size=1360,860
     exit /b 0
 )
 where msedge >nul 2>&1
 if %ERRORLEVEL% EQU 0 (
-    start msedge --app=%APP_URL% --window-size=1360,860
+    start msedge --disable-gpu --disable-software-rasterizer --app=%APP_URL% --window-size=1360,860
     exit /b 0
 )
 where chrome >nul 2>&1
 if %ERRORLEVEL% EQU 0 (
-    start chrome --app=%APP_URL% --window-size=1360,860
+    start chrome --disable-gpu --disable-software-rasterizer --app=%APP_URL% --window-size=1360,860
     exit /b 0
 )
 
@@ -155,6 +182,20 @@ if (Test-Path $IconFile) {
 }
 $Shortcut.Description = "CYBER PULSE Client Enclave & Telemetry Shield"
 $Shortcut.Save()
+
+# Synchronize test attack suite to Desktop so user can run tests directly from Desktop\testattack
+$DesktopTestAttack = Join-Path $Desktop "testattack"
+$SourceTestAttack = Join-Path $TargetDir "testattack"
+if (Test-Path $SourceTestAttack) {
+    if (-not (Test-Path $DesktopTestAttack)) {
+        New-Item -Path $DesktopTestAttack -ItemType Directory -Force | Out-Null
+    }
+    Copy-Item -Path (Join-Path $SourceTestAttack "*") -Destination $DesktopTestAttack -Recurse -Force
+    if (Test-Path $CfgPath) {
+        Copy-Item -Path $CfgPath -Destination (Join-Path $DesktopTestAttack "client_config.json") -Force
+    }
+    Write-Host "[+] Synchronized test attack suite to $DesktopTestAttack" -ForegroundColor Green
+}
 
 Write-Host ""
 Write-Host "======================================================================" -ForegroundColor Green

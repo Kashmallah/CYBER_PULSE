@@ -8,6 +8,9 @@ import numpy as np
 ROOT_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 if ROOT_DIR not in sys.path:
     sys.path.insert(0, ROOT_DIR)
+CORE_DIR = os.path.join(ROOT_DIR, 'core')
+if CORE_DIR not in sys.path:
+    sys.path.insert(0, CORE_DIR)
 
 DATA_DIR = os.path.join(ROOT_DIR, "data", "cicids")
 u1_path = os.path.join(DATA_DIR, "ubuntu1_train.csv")

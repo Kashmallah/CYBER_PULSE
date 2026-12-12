@@ -181,3 +181,5 @@ class HybridFusionModel(nn.Module):
         attn_out, _ = self.cross_attn(m, n, n)
         fused = torch.cat([m.squeeze(1), attn_out.squeeze(1)], dim=-1)
         return self.fusion_fc(fused)
+
+CrossAttentionFusion = HybridFusionModel

@@ -3,7 +3,7 @@ export interface Endpoint {
   hostname: string;
   ip_address: string;
   os_type: string;
-  status: 'online' | 'offline' | 'isolated';
+  status: 'online' | 'offline' | 'isolated' | 'under_attack';
   passcode?: string;
   cpu_usage: number;
   memory_usage: number;

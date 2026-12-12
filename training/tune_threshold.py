@@ -6,6 +6,9 @@ import json
 ROOT_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 if ROOT_DIR not in sys.path:
     sys.path.insert(0, ROOT_DIR)
+CORE_DIR = os.path.join(ROOT_DIR, 'core')
+if CORE_DIR not in sys.path:
+    sys.path.insert(0, CORE_DIR)
 
 CONFIG_PATH = os.path.join(ROOT_DIR, "checkpoints", "zeroday_config.json") if os.path.exists(os.path.join(ROOT_DIR, "checkpoints", "zeroday_config.json")) else os.path.join(ROOT_DIR, "zeroday_config.json")
 

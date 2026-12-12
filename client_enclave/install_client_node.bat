@@ -7,8 +7,8 @@ echo ======================================================================
 echo           CYBER PULSE ENDPOINT NODE AUTOMATED INSTALLER
 echo ======================================================================
 echo.
-echo  Target SOC Master Server: ws://192.168.10.3:8000/ws/agent
-echo  Node Identifier:          win-%COMPUTERNAME%
+echo  Target SOC Master Server: ws://10.97.25.2:8000/ws/agent
+echo  Node Identifier:          win-prod-01 (WIN10-FINANCE-PRIMARY)
 echo ======================================================================
 echo.
 

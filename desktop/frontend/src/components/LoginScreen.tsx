@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect } from 'react';
 import dragonLogo from '../assets/neon_cyber_dragon.jpg';
 import { Shield, Server, Cpu, Lock, User, Key, AlertTriangle, RefreshCw, Sun, Moon } from 'lucide-react';
 import { useTheme } from '../utils/theme';
@@ -21,14 +21,69 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
   const [password, setPassword] = useState('admin123');
 
   // Client Node Form State
-  const [clientId, setClientId] = useState(() => sessionStorage.getItem('cp_client_node_id') || localStorage.getItem('cp_client_node_id') || 'win-prod-01');
+  const [clientId, setClientId] = useState(() => {
+    const saved = sessionStorage.getItem('cp_client_node_id') || localStorage.getItem('cp_client_node_id');
+    if (saved && !saved.toLowerCase().startsWith('win-desktop-') && !saved.toLowerCase().startsWith('win-laptop-')) {
+      return saved;
+    }
+    return 'win-prod-01';
+  });
   const [passcode, setPasscode] = useState('client123');
   const [targetServerUrl, setTargetServerUrl] = useState(() => {
-    return localStorage.getItem('cp_server_url') || serverUrl || 'http://127.0.0.1:8000';
+    if (typeof window !== 'undefined' && window.location.protocol.startsWith('http')) {
+      return window.location.origin;
+    }
+    const saved = localStorage.getItem('cp_server_url');
+    if (saved && !saved.includes('192.168.10.3') && !saved.includes('10.16.28.229')) return saved;
+    if (serverUrl && serverUrl !== 'http://127.0.0.1:8000') return serverUrl;
+    return 'http://10.97.25.2:8000';
   });
 
   const [isLoading, setIsLoading] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+
+  // Dynamic Auto-Discovery of Reachable SOC Master
+  useEffect(() => {
+    let isMounted = true;
+    const probeSocServer = async () => {
+      // 1. Try local enclave web server discovery API
+      try {
+        const discRes = await fetch('/api/discover', { signal: AbortSignal.timeout(1500) });
+        if (discRes.ok) {
+          const discData = await discRes.json();
+          if (discData?.server_url && isMounted) {
+            setTargetServerUrl(discData.server_url);
+            localStorage.setItem('cp_server_url', discData.server_url);
+            return;
+          }
+        }
+      } catch (e) {}
+
+      // 2. Try candidate server endpoints in order
+      const candidates = [
+        targetServerUrl,
+        window.location.protocol.startsWith('http') ? window.location.origin : '',
+        'http://10.97.25.2:8000',
+        'http://192.168.229.1:8000',
+        'http://127.0.0.1:8000',
+        'http://localhost:8000'
+      ].filter(u => u && !u.includes('192.168.10.3') && !u.includes('10.16.28.229')) as string[];
+
+      for (const cand of candidates) {
+        try {
+          const clean = cand.trim().replace(/\/+$/, '');
+          const res = await fetch(`${clean}/api/fleet/endpoints`, { signal: AbortSignal.timeout(1200) });
+          if (res.ok && isMounted) {
+            setTargetServerUrl(clean);
+            localStorage.setItem('cp_server_url', clean);
+            break;
+          }
+        } catch (e) {}
+      }
+    };
+    probeSocServer();
+    return () => { isMounted = false; };
+  }, []);
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -41,33 +96,118 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
       const activeServerUrl = cleanUrl;
 
       if (portalRole === 'admin') {
-        const response = await fetch(`${activeServerUrl}/api/auth/login/server`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ username, password })
-        });
+        const isHttp = typeof window !== 'undefined' && window.location.protocol.startsWith('http');
+        const candidateUrls = [
+          isHttp ? '' : null,
+          isHttp ? window.location.origin : null,
+          'http://127.0.0.1:8000',
+          'http://localhost:8000',
+          'http://10.97.25.2:8000',
+          activeServerUrl
+        ].filter((v): v is string => v !== null && v !== undefined);
 
-        if (!response.ok) {
-          const err = await response.json();
-          throw new Error(err.detail || 'SOC Master authentication failed.');
+        let lastErr = 'Invalid server admin credentials.';
+        let success = false;
+        let successfulUrl = activeServerUrl;
+        const tried = new Set<string>();
+
+        for (const cUrl of candidateUrls) {
+          const clean = cUrl ? cUrl.trim().replace(/\/+$/, '') : '';
+          if (tried.has(clean)) continue;
+          tried.add(clean);
+
+          try {
+            const endpointUrl = clean ? `${clean}/api/auth/login/server` : '/api/auth/login/server';
+            const response = await fetch(endpointUrl, {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ username, password }),
+              signal: AbortSignal.timeout(3000)
+            });
+
+            let data: any = null;
+            try {
+              data = await response.json();
+            } catch {
+              data = null;
+            }
+
+            if (response.ok) {
+              success = true;
+              if (clean) successfulUrl = clean;
+              localStorage.setItem('cp_server_url', successfulUrl);
+              break;
+            } else if (response.status === 401 || response.status === 400 || response.status === 403) {
+              lastErr = data?.detail || 'Invalid server admin credentials.';
+              throw new Error(lastErr);
+            } else {
+              lastErr = data?.detail || `Server returned HTTP ${response.status}`;
+            }
+          } catch (e: any) {
+            if (e.message && (e.message.includes('credentials') || e.message.includes('Invalid'))) {
+              throw e;
+            }
+            lastErr = e.message || lastErr;
+          }
         }
 
-        await response.json();
+        if (!success) {
+          throw new Error(lastErr.includes('Failed to fetch') ? 'Cannot connect to Central SOC Master server (port 8000). Please verify the server is running.' : lastErr);
+        }
+
         onLoginSuccess('admin');
       } else {
-        const response = await fetch(`${activeServerUrl}/api/auth/login/client`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ client_id: clientId, passcode })
-        });
+        // For Client Enclave: Try activeServerUrl with automatic multi-path fallback
+        const candidateUrls = [
+          activeServerUrl,
+          'http://10.97.25.2:8000',
+          'http://192.168.229.1:8000',
+          'http://127.0.0.1:8000',
+          ''
+        ].filter(v => v !== undefined) as string[];
 
-        if (!response.ok) {
-          const err = await response.json();
-          throw new Error(err.detail || 'Endpoint Node authentication failed.');
+        let lastErr = 'Endpoint Node authentication failed.';
+        let successData: any = null;
+        let successfulUrl = activeServerUrl;
+
+        for (const cUrl of candidateUrls) {
+          try {
+            const endpointUrl = cUrl ? `${cUrl.trim().replace(/\/+$/, '')}/api/auth/login/client` : '/api/auth/login/client';
+            const response = await fetch(endpointUrl, {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ client_id: clientId, passcode }),
+              signal: AbortSignal.timeout(3500)
+            });
+
+            if (response.ok) {
+              successData = await response.json();
+              if (cUrl) successfulUrl = cUrl.trim().replace(/\/+$/, '');
+              break;
+            } else {
+              try {
+                const err = await response.json();
+                lastErr = err.detail || lastErr;
+              } catch (_) {}
+            }
+          } catch (e: any) {
+            lastErr = e.message || lastErr;
+          }
         }
 
-        const data = await response.json();
-        onLoginSuccess('client', data.client_id);
+        if (!successData) {
+          throw new Error(lastErr);
+        }
+
+        localStorage.setItem('cp_server_url', successfulUrl);
+        // Persist configured server URL into client enclave daemon
+        fetch('/api/config', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ server_url: successfulUrl, client_id: clientId, is_logged_in: true })
+        }).catch(() => {});
+
+        onLoginSuccess('client', successData.client_id || clientId);
       }
     } catch (err: any) {
       console.error(err);
@@ -225,7 +365,7 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
                   required
                   value={targetServerUrl}
                   onChange={(e) => setTargetServerUrl(e.target.value)}
-                  placeholder="e.g. http://127.0.0.1:8000 or http://192.168.10.3:8000"
+                  placeholder="e.g. http://127.0.0.1:8000 or http://10.97.25.2:8000"
                   className="w-full bg-slate-950 border border-slate-800 rounded-lg px-3 py-2 text-xs text-purple-400 font-mono placeholder-slate-600 focus:outline-none focus:border-purple-400 focus:ring-1 focus:ring-purple-400/30"
                 />
               </div>
